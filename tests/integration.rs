@@ -1248,3 +1248,59 @@ fn bundle_libraries_find_frameworks_through_symlinks() {
     assert!(canon.contains(&app.join("Contents/Frameworks/Extra.dylib")
         .canonicalize().unwrap()));
 }
+
+/// Like build_run_exec but the guest dereferences null at entry: exactly
+/// what a real macOS binary does when its runtime glue is stubbed out.
+fn build_fault_exec() -> Vec<u8> {
+    const ENTRY_OFF: u64 = 256;
+    let mut d = Vec::new();
+    put_u32(0xfeed_facf, &mut d); // magic
+    put_u32(0x0100_0007, &mut d); // cputype x86_64
+    put_u32(3, &mut d); // cpusubtype
+    put_u32(2, &mut d); // MH_EXECUTE
+    put_u32(2, &mut d); // ncmds
+    put_u32(96, &mut d); // 72 + 24
+    put_u32(0, &mut d); // flags
+    put_u32(0, &mut d); // reserved
+
+    // __TEXT only
+    let mut seg = Vec::new();
+    put_u32(0x19, &mut seg);
+    put_u32(72, &mut seg);
+    seg.extend_from_slice(b"__TEXT\0\0\0\0\0\0\0\0\0\0");
+    seg.extend_from_slice(&0x10_0000u64.to_le_bytes()); // vmaddr
+    seg.extend_from_slice(&512u64.to_le_bytes()); // vmsize
+    seg.extend_from_slice(&0u64.to_le_bytes()); // fileoff
+    seg.extend_from_slice(&512u64.to_le_bytes()); // filesize
+    put_u32(7, &mut seg); // maxprot
+    put_u32(5, &mut seg); // initprot r-x
+    put_u32(0, &mut seg); // nsects
+    put_u32(0, &mut seg); // flags
+    d.extend_from_slice(&seg);
+
+    // LC_MAIN
+    put_u32(0x8000_0028, &mut d);
+    put_u32(24, &mut d);
+    d.extend_from_slice(&ENTRY_OFF.to_le_bytes()); // entryoff
+    d.extend_from_slice(&0u64.to_le_bytes()); // stacksize
+
+    // guest code: mov rax, [0] -> SIGSEGV with fault address 0
+    while d.len() < ENTRY_OFF as usize {
+        d.push(0x90); // nop padding
+    }
+    d.extend_from_slice(&[0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00]);
+    d
+}
+
+#[test]
+fn guest_faults_become_coded_exits() {
+    use tacho_lib::macho::loader;
+    let data = build_fault_exec();
+    let img = tacho_lib::parse_slice_for_tests(&data, "mem");
+    // the child installs a SIGSEGV handler before the jump: the fault at
+    // guest pc becomes exit(128+11) with the fault line on stderr, so the
+    // parent can report a code instead of a bare kill
+    let code = loader::run_in_child(&img, &data)
+        .expect("fault handler converts the signal into an exit code");
+    assert_eq!(code, 128 + 11);
+}

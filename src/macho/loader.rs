@@ -24,7 +24,132 @@ extern "C" {
     fn syscall(num: i64, ...) -> i64;
     fn close(fd: i32) -> i32;
     fn waitpid(pid: i32, status: *mut i32, opts: i32) -> i32;
+    fn sigaction(
+        sig: i32,
+        act: *const SigAction,
+        old: *mut SigAction,
+    ) -> i32;
     fn _exit(code: i32) -> !;
+}
+
+/// glibc's struct sigaction on x86_64: handler, 128-byte sigset, flags,
+/// restorer. glibc fills in its own restorer, unlike the raw syscall.
+#[repr(C)]
+pub struct SigAction {
+    pub handler: usize,
+    pub mask: [u64; 16],
+    pub flags: i32,
+    pub restorer: usize,
+}
+
+const SA_SIGINFO: i32 = 4;
+
+/// Slide of the image currently executing in a child, so the fault
+/// handler can translate a faulting PC back to a guest vmaddr.
+static FAULT_SLIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Async-signal-safe crash report: the faulting PC as the child sees it,
+/// the guest vmaddr it corresponds to (pc - slide) and the faulting data
+/// address, then exit(128+signal) so the parent reports a code instead of
+/// a bare kill. x86_64 Linux only: RIP sits at offset 168 of ucontext_t
+/// (uc_flags 8 + uc_link 8 + uc_stack 24), si_addr at offset 16 of
+/// siginfo_t.
+extern "C" fn fault_handler(sig: i32, info: *mut u8, ctx: *mut u8) {
+    unsafe {
+        let pc = if ctx.is_null() {
+            0
+        } else {
+            *(ctx.add(168) as *const u64)
+        };
+        let addr = if info.is_null() {
+            0
+        } else {
+            *(info.add(16) as *const u64)
+        };
+        let slide = FAULT_SLIDE.load(std::sync::atomic::Ordering::Relaxed);
+        let guest = pc.wrapping_sub(slide);
+        let mut buf = [0u8; 160];
+        let mut n = 0usize;
+        put_str(&mut buf, &mut n, b"tacho: guest fault: signal ");
+        put_num(&mut buf, &mut n, sig as u64);
+        put_str(&mut buf, &mut n, b" pc=0x");
+        put_hex(&mut buf, &mut n, pc);
+        put_str(&mut buf, &mut n, b" guest=0x");
+        put_hex(&mut buf, &mut n, guest);
+        put_str(&mut buf, &mut n, b" addr=0x");
+        put_hex(&mut buf, &mut n, addr);
+        put_str(&mut buf, &mut n, b"\n");
+        // write(2) via the raw syscall: declaring an extern named
+        // `write` clashes with the standard library's runtime symbol
+        syscall(1, 2i64, buf.as_ptr(), n as usize);
+        _exit(128 + sig);
+    }
+}
+
+fn put_str(buf: &mut [u8], n: &mut usize, s: &[u8]) {
+    for (i, b) in s.iter().enumerate() {
+        if *n + i < buf.len() {
+            buf[*n + i] = *b;
+        }
+    }
+    *n += s.len();
+}
+
+fn put_hex(buf: &mut [u8], n: &mut usize, mut v: u64) {
+    let digits = b"0123456789abcdef";
+    let mut tmp = [0u8; 16];
+    let mut i = 0;
+    while v > 0 {
+        tmp[i] = digits[(v & 0xf) as usize];
+        v >>= 4;
+        i += 1;
+    }
+    if i == 0 {
+        tmp[0] = b'0';
+        i = 1;
+    }
+    let mut out = [0u8; 17];
+    out[0] = b'0';
+    out[1] = b'x';
+    for (j, d) in tmp[..i].iter().rev().enumerate() {
+        out[2 + j] = *d;
+    }
+    put_str(buf, n, &out[..2 + i]);
+}
+
+fn put_num(buf: &mut [u8], n: &mut usize, v: u64) {
+    let mut tmp = [0u8; 20];
+    let mut i = 0;
+    let mut v = v;
+    while v > 0 {
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        i += 1;
+    }
+    if i == 0 {
+        tmp[0] = b'0';
+        i = 1;
+    }
+    let mut rev = [0u8; 20];
+    for (j, d) in tmp[..i].iter().rev().enumerate() {
+        rev[j] = *d;
+    }
+    put_str(buf, n, &rev[..i]);
+}
+
+/// Install the crash reporter for the signals a guest can raise.
+fn install_fault_reporter(slide: u64) {
+    let act = SigAction {
+        handler: fault_handler as extern "C" fn(i32, *mut u8, *mut u8) as usize,
+        mask: [0; 16],
+        flags: SA_SIGINFO,
+        restorer: 0,
+    };
+    for sig in [4, 7, 8, 11] {
+        // SIGILL, SIGBUS, SIGFPE, SIGSEGV
+        unsafe { sigaction(sig, &act, std::ptr::null_mut()) };
+    }
+    FAULT_SLIDE.store(slide, std::sync::atomic::Ordering::Relaxed);
 }
 
 const PROT_READ: i32 = 1;
@@ -696,14 +821,17 @@ pub fn run_with_closure(
         for dm in &dep_maps {
             seal_protections(dm);
         }
-        eprintln!(
-            "dbg: child entry slot={:#x} maps={}",
-            unsafe { std::ptr::read_volatile((m.base as u64 + 0x100000) as *const u64) },
-            dep_maps.len()
-        );
         let Some(e) = entry_vmaddr(img) else {
             unsafe { _exit(127) };
         };
+        eprintln!(
+            "dbg: child entry vmaddr={:#x} slide={:#x} jump={:#x} maps={}",
+            e,
+            m.slide,
+            e + m.slide,
+            dep_maps.len()
+        );
+        install_fault_reporter(m.slide);
         let f: unsafe extern "C" fn() -> ! = unsafe { std::mem::transmute(e + m.slide) };
         unsafe { f() };
     }
