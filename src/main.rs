@@ -72,7 +72,9 @@ fn print_usage() {
            env <app.app>\n\
            list-missing [--root DIR] [--json] <program or .app>\n\
            map [--child] <macho>       segment mapping dry run, optionally forked\n\
-           run <macho>                 map, apply fixups and jump to entry in a child
+           run [--lib <dylib>]... <macho>
+                                       map the executable plus its dependency
+                                       closure, apply fixups, jump to entry
            bridge [--call Class sel] <macho>
                                        register ObjC metadata as the runtime;
                                        --call dispatches a message in a child\n\
@@ -172,6 +174,30 @@ fn cmd_bridge(args: &[String]) {
 }
 
 fn cmd_run(args: &[String]) {
+    let mut libs: Vec<String> = Vec::new();
+    let mut file = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--lib" => libs.push(it.next().cloned().unwrap_or_default()),
+            other => file = Some(other.to_string()),
+        }
+    }
+    let Some(f) = file else { die("run: need a file") };
+    let (data, img) = load_any(Path::new(&f));
+    let mut deps: Vec<(macho::Image, Vec<u8>)> = Vec::new();
+    for p in &libs {
+        let (dd, di) = load_any(Path::new(p));
+        deps.push((di, dd));
+    }
+    match loader::run_with_closure(&img, &data, &deps) {
+        Ok(code) => outln!("guest exited with {}", code),
+        Err(e) => die(&format!("run: {e}")),
+    }
+}
+
+#[allow(dead_code)]
+fn cmd_run_old(args: &[String]) {
     if args.is_empty() {
         die("run: need a file");
     }
