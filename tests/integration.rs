@@ -246,8 +246,8 @@ fn build_objc_dylib() -> Vec<u8> {
     const ML_OFF: u64 = 484;
     const TYPES_OFF: u64 = 516;
     const NAME_OFF: u64 = 520;
-    const IMP_ALLOC: u64 = 0x1000;
-    const IMP_INIT: u64 = 0x1010;
+    const IMP_ALLOC: u64 = 528;
+    const IMP_INIT: u64 = 536;
 
     let mut d = Vec::new();
     put_u32(0xfeed_facf, &mut d); // magic
@@ -265,7 +265,7 @@ fn build_objc_dylib() -> Vec<u8> {
     seg.extend_from_slice(b"__TEXT\0\0\0\0\0\0\0\0\0\0"); // segname, 16 bytes
     put_u32(0, &mut seg);
     put_u32(0, &mut seg); // vmaddr 0 (u64)
-    let vmsize = 528u64;
+    let vmsize = 576u64;
     seg.extend_from_slice(&vmsize.to_le_bytes());
     seg.extend_from_slice(&0u64.to_le_bytes()); // fileoff
     seg.extend_from_slice(&vmsize.to_le_bytes()); // filesize
@@ -322,7 +322,20 @@ fn build_objc_dylib() -> Vec<u8> {
     d.extend_from_slice(&((IMP_INIT as i64 - 512) as i32).to_le_bytes());
     d.extend_from_slice(b"@:\0\0"); // 516..520, method types
     d.extend_from_slice(b"MyClass\0");
-    assert_eq!(d.len(), 528);
+    // IMP code stubs at 528 and 536: return 7 / 11 so dispatch tests can
+    // observe which IMP was called
+    while d.len() < IMP_ALLOC as usize {
+        d.push(0x90);
+    }
+    d.extend_from_slice(&[0xb8, 0x07, 0x00, 0x00, 0x00, 0xc3]); // mov eax,7; ret
+    while d.len() < IMP_INIT as usize {
+        d.push(0x90);
+    }
+    d.extend_from_slice(&[0xb8, 0x0b, 0x00, 0x00, 0x00, 0xc3]); // mov eax,11; ret
+    // file must cover the declared filesize or the loader skips the copy
+    while d.len() < 576 {
+        d.push(0);
+    }
     d
 }
 
@@ -339,19 +352,17 @@ fn objc_extracts_classes_methods_and_selectors() {
         .iter()
         .map(|m| (m.sel.clone(), m.imp))
         .collect();
+    assert_eq!(info.classes[0].vmaddr, 372);
     assert_eq!(
         m,
-        vec![
-            ("alloc".to_string(), 0x1000),
-            ("init".to_string(), 0x1010),
-        ]
+        vec![("alloc".to_string(), 528), ("init".to_string(), 536)]
     );
     assert_eq!(info.selectors, vec!["alloc"]);
     assert_eq!(info.method_names, vec!["alloc", "init"]);
     // the bridge table carries the same data as JSON
     let js = info.to_json();
     assert!(js.contains("\"name\": \"MyClass\""));
-    assert!(js.contains("0x1000"));
+    assert!(js.contains("0x210"));
 }
 
 #[test]
@@ -531,3 +542,294 @@ fn rebases_follow_the_slide() {
     };
     assert_eq!(slid, 0x200000 + m.slide);
 }
+
+/// uleb128 writer for hand-built export tries and chain entries.
+fn put_uleb(mut v: u64, out: &mut Vec<u8>) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            break;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// Export trie with a single regular symbol at `addr`.
+fn export_trie_one(name: &str, addr: u64) -> Vec<u8> {
+    let mut trie = Vec::new();
+    trie.push(0x00); // root: no terminal data
+    trie.push(0x01); // one edge
+    trie.extend_from_slice(name.as_bytes());
+    trie.push(0); // NUL-terminated edge label
+    trie.push(0x08); // child node at offset 8
+    let mut child = Vec::new();
+    let mut term = Vec::new();
+    term.push(0x00); // EXPORT_SYMBOL_FLAGS_KIND_REGULAR
+    put_uleb(addr, &mut term);
+    child.push(term.len() as u8);
+    child.extend_from_slice(&term);
+    child.push(0x00); // terminal nodes still carry an edge count (zero)
+    assert_eq!(child.len(), 6);
+    trie.extend_from_slice(&child);
+    trie
+}
+
+/// A thin MH_EXECUTE image with __TEXT at 0x100000 and __DATA at 0x200000,
+/// classic dyld_info bind stream, and one exported symbol _Foo at the
+/// image base. Used for bind application tests.
+fn build_bind_exec() -> Vec<u8> {
+    let mut d = Vec::new();
+    put_u32(0xfeed_facf, &mut d);
+    put_u32(0x0100_0007, &mut d); // cputype x86_64
+    put_u32(3, &mut d); // cpusubtype
+    put_u32(2, &mut d); // MH_EXECUTE
+    put_u32(4, &mut d); // ncmds
+    put_u32(208, &mut d); // 72 + 72 + 48 + 16
+    put_u32(0, &mut d);
+    put_u32(0, &mut d);
+
+    for (segname, vmaddr, filesize) in [
+        (b"__TEXT\0\0\0\0\0\0\0\0\0\0", 0x10_0000u64, 512u64),
+        (b"__DATA\0\0\0\0\0\0\0\0\0\0", 0x20_0000u64, 16u64),
+    ] {
+        let mut seg = Vec::new();
+        put_u32(0x19, &mut seg);
+        put_u32(72, &mut seg);
+        seg.extend_from_slice(segname);
+        seg.extend_from_slice(&vmaddr.to_le_bytes());
+        seg.extend_from_slice(&filesize.to_le_bytes()); // vmsize
+        seg.extend_from_slice(&(if vmaddr == 0x10_0000 { 0u64 } else { 512u64 }).to_le_bytes());
+        seg.extend_from_slice(&filesize.to_le_bytes());
+        put_u32(7, &mut seg);
+        put_u32(if vmaddr == 0x10_0000 { 5 } else { 3 }, &mut seg);
+        put_u32(0, &mut seg);
+        put_u32(0, &mut seg);
+        d.extend_from_slice(&seg);
+    }
+    // LC_DYLD_INFO, bind stream patched below
+    let di_pos = d.len();
+    put_u32(0x20, &mut d); // LC_DYLD_INFO
+    put_u32(48, &mut d); // cmdsize
+    for _ in 0..10 {
+        put_u32(0, &mut d);
+    }
+    // LC_DYLD_EXPORTS_TRIE, offsets patched below
+    let et_pos = d.len();
+    put_u32(0x8000_0033, &mut d); // LC_DYLD_EXPORTS_TRIE
+    put_u32(16, &mut d); // cmdsize
+    for _ in 0..2 {
+        put_u32(0, &mut d);
+    }
+    assert_eq!(d.len(), 240);
+
+    let trie = export_trie_one("_Foo", 0x10_0000);
+    let trie_off = d.len() as u32;
+    d.extend_from_slice(&trie);
+
+    // bind stream: bind __DATA slot 0 to self "_Foo", slot 8 to weak
+    // "_Bar" that nothing provides
+    while d.len() < 256 {
+        d.push(0);
+    }
+    let bind_off = d.len() as u32;
+    let mut bs: Vec<u8> = vec![0x40]; // SET_SYMBOL_TRAILING_FLAGS_IMM
+    bs.extend_from_slice(b"_Foo\0");
+    bs.push(0x71); // SET_SEGMENT_AND_OFFSET_ULEB, segment 1
+    bs.push(0x00);
+    bs.push(0x80); // DO_BIND
+    bs.push(0x41); // weak symbol flag
+    bs.extend_from_slice(b"_Bar\0");
+    bs.push(0x71);
+    bs.push(0x08);
+    bs.push(0x80);
+    d.extend_from_slice(&bs);
+
+    // __DATA contents: two zero slots
+    while d.len() < 512 {
+        d.push(0);
+    }
+    d.extend_from_slice(&[0u8; 16]);
+
+    d[di_pos + 16..di_pos + 20].copy_from_slice(&bind_off.to_le_bytes());
+    d[di_pos + 20..di_pos + 24].copy_from_slice(&(bs.len() as u32).to_le_bytes());
+    d[et_pos + 8..et_pos + 12].copy_from_slice(&trie_off.to_le_bytes());
+    d[et_pos + 12..et_pos + 16].copy_from_slice(&(trie.len() as u32).to_le_bytes());
+    d
+}
+
+#[test]
+fn binds_resolve_self_exports_and_report_missing() {
+    use tacho_lib::macho::loader;
+    let data = build_bind_exec();
+    let img = tacho_lib::parse_slice_for_tests(&data, "mem");
+    let m = loader::map_image_with(&img, &data, Some(0x100000)).unwrap();
+    assert_eq!(m.slide, 0);
+    let noop: loader::Resolver<'_> = &|_l, _n| None;
+    let counts = loader::apply_binds(&img, &data, &m, noop);
+
+    assert_eq!(counts.resolved, 1, "self export must resolve");
+    assert_eq!(counts.weak_unresolved, 1, "weak absent must be tolerated");
+    assert!(counts.missing.is_empty(), "weak unresolved is not a missing strong import");
+    let slot0 = unsafe { std::ptr::read_volatile((m.base as u64 + 0x100000) as *const u64) };
+    assert_eq!(slot0, 0x10_0000, "self bind writes the slid vmaddr");
+    let slot1 = unsafe { std::ptr::read_volatile((m.base as u64 + 0x100008) as *const u64) };
+    assert_eq!(slot1, 0, "unresolved weak binds are zeroed");
+}
+
+/// Executable with chained fixups (PTR_64_OFFSET): a rebase chain entry
+/// and a bind chain entry into __DATA, standard dyld encoding.
+fn build_chained_exec() -> Vec<u8> {
+    let mut d = Vec::new();
+    put_u32(0xfeed_facf, &mut d);
+    put_u32(0x0100_0007, &mut d);
+    put_u32(3, &mut d);
+    put_u32(2, &mut d); // MH_EXECUTE
+    put_u32(4, &mut d); // ncmds
+    put_u32(208, &mut d);
+    put_u32(0, &mut d);
+    put_u32(0, &mut d);
+
+    for (segname, vmaddr, filesize) in [
+        (b"__TEXT\0\0\0\0\0\0\0\0\0\0", 0x10_0000u64, 512u64),
+        (b"__DATA\0\0\0\0\0\0\0\0\0\0", 0x20_0000u64, 16u64),
+    ] {
+        let mut seg = Vec::new();
+        put_u32(0x19, &mut seg);
+        put_u32(72, &mut seg);
+        seg.extend_from_slice(segname);
+        seg.extend_from_slice(&vmaddr.to_le_bytes());
+        seg.extend_from_slice(&filesize.to_le_bytes());
+        seg.extend_from_slice(&(if vmaddr == 0x10_0000 { 0u64 } else { 512u64 }).to_le_bytes());
+        seg.extend_from_slice(&filesize.to_le_bytes());
+        put_u32(7, &mut seg);
+        put_u32(if vmaddr == 0x10_0000 { 5 } else { 3 }, &mut seg);
+        put_u32(0, &mut seg);
+        put_u32(0, &mut seg);
+        d.extend_from_slice(&seg);
+    }
+    let cf_pos = d.len();
+    put_u32(0x8000_0034, &mut d); // LC_DYLD_CHAINED_FIXUPS
+    put_u32(16, &mut d); // cmdsize
+    for _ in 0..2 {
+        put_u32(0, &mut d);
+    }
+    let et_pos = d.len();
+    put_u32(0x8000_0033, &mut d); // LC_DYLD_EXPORTS_TRIE
+    put_u32(16, &mut d); // cmdsize
+    for _ in 0..2 {
+        put_u32(0, &mut d);
+    }
+
+    let trie = export_trie_one("_Foo", 0x10_0000);
+    let trie_off = d.len() as u32;
+    d.extend_from_slice(&trie);
+    // chained fixups blob
+    let cf_off = d.len() as u32;
+    let mut blob: Vec<u8> = Vec::new();
+    // header: version, starts_off, imports_off, symbols_off, count, fmt, symfmt
+    blob.extend_from_slice(&0u32.to_le_bytes()); // version
+    blob.extend_from_slice(&28u32.to_le_bytes()); // starts_offset
+    blob.extend_from_slice(&64u32.to_le_bytes()); // imports_offset
+    blob.extend_from_slice(&68u32.to_le_bytes()); // symbols_offset
+    blob.extend_from_slice(&1u32.to_le_bytes()); // imports_count
+    blob.extend_from_slice(&0u32.to_le_bytes()); // imports_format: chained_import
+    blob.extend_from_slice(&0u32.to_le_bytes()); // symbols_format
+    assert_eq!(blob.len(), 28);
+    // starts_in_image: seg_count, seg_info_offset[1]
+    blob.extend_from_slice(&1u32.to_le_bytes());
+    blob.extend_from_slice(&8u32.to_le_bytes()); // segment table at blob+28+8
+    // starts_in_segment: size, page_size, pointer_format, segment_offset,
+    // max_valid, pages_count, page_starts[]
+    blob.extend_from_slice(&26u32.to_le_bytes()); // size
+    blob.extend_from_slice(&4096u16.to_le_bytes()); // page size
+    blob.extend_from_slice(&2u16.to_le_bytes()); // DYLD_CHAINED_PTR_64_OFFSET
+    blob.extend_from_slice(&0x20_0000u64.to_le_bytes()); // segment_offset
+    blob.extend_from_slice(&0u32.to_le_bytes()); // max_valid_pointer
+    blob.extend_from_slice(&1u32.to_le_bytes()); // pages_count
+    blob.extend_from_slice(&0u16.to_le_bytes()); // page 0 starts at offset 0
+    assert_eq!(blob.len(), 62);
+    while blob.len() < 64 {
+        blob.push(0);
+    }
+    // import record (format 0): ord 0 (self), not weak, not lazy, name at 0
+    blob.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(blob.len(), 68);
+    blob.extend_from_slice(b"_Foo\0");
+    d.extend_from_slice(&blob);
+
+    // __DATA: two encoded chain entries
+    while d.len() < 512 {
+        d.push(0);
+    }
+    let target = 0x10_0000u64; // image offset of __DATA from the base
+    let rebase = (target << 21) | 8u64; // next entry 8 bytes ahead
+    d.extend_from_slice(&rebase.to_le_bytes());
+    let chained_bind = 0x1000u64; // next=0, bind=1, ordinal=0, addend=0
+    d.extend_from_slice(&chained_bind.to_le_bytes());
+
+    d[cf_pos + 8..cf_pos + 12].copy_from_slice(&cf_off.to_le_bytes());
+    d[cf_pos + 12..cf_pos + 16].copy_from_slice(&(blob.len() as u32).to_le_bytes());
+    d[et_pos + 8..et_pos + 12].copy_from_slice(&trie_off.to_le_bytes());
+    d[et_pos + 12..et_pos + 16].copy_from_slice(&(trie.len() as u32).to_le_bytes());
+    d
+}
+
+#[test]
+fn chained_fixups_apply_rebases_and_binds() {
+    use tacho_lib::macho::loader;
+    let data = build_chained_exec();
+    let img = tacho_lib::parse_slice_for_tests(&data, "mem");
+    let m = loader::map_image_with(&img, &data, Some(0x100000)).unwrap();
+    let noop: loader::Resolver<'_> = &|_l, _n| None;
+    let counts = loader::apply_chained_fixups(&img, &data, &m, noop);
+    assert_eq!(counts.resolved, 2, "rebase entry plus self bind");
+    let slot0 = unsafe { std::ptr::read_volatile((m.base as u64 + 0x100000) as *const u64) };
+    assert_eq!(slot0, 0x20_0000, "PTR_64_OFFSET rebase restores the vmaddr");
+    let slot1 = unsafe { std::ptr::read_volatile((m.base as u64 + 0x100008) as *const u64) };
+    assert_eq!(slot1, 0x10_0000, "chained bind resolves against self exports");
+}
+
+#[test]
+fn bridge_dispatch_calls_real_imps() {
+    use tacho_lib::macho::{bridge, loader};
+    let data = build_objc_dylib();
+    let img = tacho_lib::parse_slice_for_tests(&data, "mem");
+    let m = loader::map_image(&img, &data).unwrap();
+    let rt = bridge::build(&img, &data, &m);
+    assert_eq!(rt.classes.len(), 1);
+    let cls_addr = *rt.classes.keys().next().unwrap();
+    unsafe {
+        let sel_alloc = bridge::tacho_sel_registerName(b"alloc\0".as_ptr());
+        let sel_init = bridge::tacho_sel_registerName(b"init\0".as_ptr());
+        // class object dispatches its own method list
+        let r = bridge::dispatch_with(Some(&rt), cls_addr, sel_alloc, 0, 0);
+        assert_eq!(r, 7, "alloc IMP stub must run");
+        let r = bridge::dispatch_with(Some(&rt), cls_addr, sel_init, 0, 0);
+        assert_eq!(r, 11, "init IMP stub must run");
+        let r = bridge::dispatch_with(Some(&rt), cls_addr, 0, 0, 0);
+        assert_eq!(r, 0, "null selector dispatches nothing");
+        let r = bridge::dispatch_with(Some(&rt), 0, sel_alloc, 0, 0);
+        assert_eq!(r, 0, "nil object returns nil");
+    }
+}
+
+#[test]
+fn bridge_call_in_child_dispatches_in_child() {
+    use tacho_lib::macho::loader;
+    let data = build_objc_dylib();
+    let img = tacho_lib::parse_slice_for_tests(&data, "mem");
+    let code = loader::bridge_call_in_child(&img, &data, "MyClass", "alloc")
+        .expect("child dispatch must run");
+    assert_eq!(code, 7);
+    let code = loader::bridge_call_in_child(&img, &data, "MyClass", "init")
+        .expect("child dispatch must run");
+    assert_eq!(code, 11);
+    let code = loader::bridge_call_in_child(&img, &data, "MyClass", "nope")
+        .expect("child dispatch must run");
+    assert_eq!(code, 0, "unknown selector yields nil");
+    let r = loader::bridge_call_in_child(&img, &data, "NoSuchClass", "alloc");
+    assert!(matches!(r, Ok(128)), "unknown class is reported distinctly");
+}
+
