@@ -209,7 +209,7 @@ fn cmd_run(args: &[String]) {
         }
     }
     let Some(f) = file else { die("run: need a file") };
-    let (data, img) = load_any(&resolve_run_target(Path::new(&f)));
+    let (data, img) = load_any(&resolve_run_target(&expand_tilde(&f)));
     let mut deps: Vec<(macho::Image, Vec<u8>)> = Vec::new();
     for p in &libs {
         let (dd, di) = load_any(Path::new(p));
@@ -537,11 +537,23 @@ fn cmd_list_missing(args: &[String]) {
     }
 }
 
+/// Expand a leading `~/` or bare `~` to $HOME. Quoted "~" paths arrive
+/// unexpanded from shells and from desktop files alike.
+fn expand_tilde(p: &str) -> PathBuf {
+    if p == "~" {
+        return PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    }
+    if let Some(rest) = p.strip_prefix("~/") {
+        return PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(rest);
+    }
+    PathBuf::from(p)
+}
+
 fn cmd_install(args: &[String]) {
     if args.is_empty() {
         die("install: need a .dmg image or an .app bundle");
     }
-    let src = PathBuf::from(&args[0]);
+    let src = expand_tilde(&args[0]);
     let (apps_root, desktop_dir) = installer::default_paths();
     match installer::install(&src, &apps_root, &desktop_dir, "tacho") {
         Ok(o) => {
@@ -568,7 +580,7 @@ fn cmd_launch(args: &[String]) {
         }
     }
     let Some(f) = file else { die("launch: need an .app bundle or a Mach-O") };
-    let p = PathBuf::from(&f);
+    let p = expand_tilde(&f);
     // .app bundles: start Contents/MacOS/<CFBundleExecutable> and pick up
     // the bundle's own frameworks plus its LSEnvironment
     if installer::is_app_dir(&p) {
@@ -579,16 +591,8 @@ fn cmd_launch(args: &[String]) {
         for (k, v) in &b.ls_environment {
             std::env::set_var(k, v);
         }
-        let fw = p.join("Contents/Frameworks");
-        if fw.is_dir() {
-            if let Ok(rd) = std::fs::read_dir(&fw) {
-                for e in rd.filter_map(|e| e.ok()) {
-                    let path = e.path();
-                    if path.extension().map(|x| x == "dylib").unwrap_or(false) {
-                        libs.push(path.to_string_lossy().into_owned());
-                    }
-                }
-            }
+        for lib in bundle::bundle_libraries(&p) {
+            libs.push(lib.to_string_lossy().into_owned());
         }
         let Some(exec) = b.executable_path else {
             die("launch: bundle has no main executable");
