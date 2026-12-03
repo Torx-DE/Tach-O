@@ -7,6 +7,7 @@
 pub mod bind;
 pub mod exports;
 pub mod loader;
+pub mod objc;
 
 use std::fmt;
 
@@ -28,8 +29,8 @@ pub const LC_RPATH: u32 = LC_REQ_DYLD | 0x1c;
 pub const LC_CODE_SIGNATURE: u32 = 0x1d;
 pub const LC_SEGMENT_SPLIT_INFO: u32 = 0x1e;
 pub const LC_REEXPORT_DYLIB: u32 = LC_REQ_DYLD | 0x1f;
-pub const LC_DYLD_INFO: u32 = 0x22;
-pub const LC_DYLD_INFO_ONLY: u32 = LC_REQ_DYLD | 0x22;
+pub const LC_DYLD_INFO: u32 = 0x20;
+pub const LC_DYLD_INFO_ONLY: u32 = LC_REQ_DYLD | 0x20;
 pub const LC_LOAD_UPWARD_DYLIB: u32 = LC_REQ_DYLD | 0x23;
 pub const LC_VERSION_MIN_MACOSX: u32 = 0x25;
 pub const LC_FUNCTION_STARTS: u32 = 0x26;
@@ -94,6 +95,9 @@ pub struct Image {
     pub flags: u32,
     pub segments: Vec<Segment>,
     pub dylibs: Vec<DylibDep>,
+    /// LC_LAZY_LOAD_DYLIB targets; kept apart because they do not consume
+    /// bind ordinals.
+    pub lazy_dylibs: Vec<String>,
     pub rpaths: Vec<String>,
     pub uuid: Option<[u8; 16]>,
     pub entry_off: Option<u64>,
@@ -469,7 +473,7 @@ pub fn parse_slice(slice: &[u8], path: &str) -> Result<Image, MachError> {
 
         // dylib-type commands share the dylib_command layout
         const LC_LOAD_WEAK_DYLIB: u32 = LC_REQ_DYLD | 0x18;
-        const LC_LAZY_LOAD_DYLIB: u32 = 0x20;
+        const LC_LAZY_LOAD_DYLIB: u32 = LC_REQ_DYLD | 0x22;
         const LC_LOAD_DYLIB: u32 = 0xc;
         const LC_ID_DYLIB: u32 = 0xd;
         let is_dylib_cmd = matches!(
@@ -492,6 +496,9 @@ pub fn parse_slice(slice: &[u8], path: &str) -> Result<Image, MachError> {
                 if cmd == LC_ID_DYLIB {
                     // the image's own install name, consumes no bind ordinal
                     img.install_name = Some(name);
+                } else if cmd == LC_LAZY_LOAD_DYLIB {
+                    // loaded on demand, also consumes no bind ordinal
+                    img.lazy_dylibs.push(name);
                 } else {
                     img.dylibs.push(DylibDep {
                         name,
