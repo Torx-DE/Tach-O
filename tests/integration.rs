@@ -17,7 +17,7 @@ fn build_minimal_dylib() -> Vec<u8> {
     put_u32(0x0100_0007, &mut d); // cputype x86_64
     put_u32(3, &mut d); // cpusubtype
     put_u32(6, &mut d); // filetype MH_DYLIB
-    put_u32(3, &mut d); // ncmds
+    put_u32(4, &mut d); // ncmds
     put_u32(0, &mut d); // sizeofcmds (patched below)
     put_u32(0, &mut d); // flags
     put_u32(0, &mut d); // reserved
@@ -52,11 +52,26 @@ fn build_minimal_dylib() -> Vec<u8> {
     put_u32(0, &mut st); // stroff (patched below)
     put_u32(0, &mut st); // strsize
 
-    let sizeofcmds = (id.len() + dep.len() + st.len()) as u32;
+    let sizeofcmds = (id.len() + dep.len() + st.len() + 48) as u32;
     d[20..24].copy_from_slice(&sizeofcmds.to_le_bytes()); // sizeofcmds field at offset 20
     d.extend_from_slice(&id);
     d.extend_from_slice(&dep);
     d.extend_from_slice(&st);
+
+    // LC_DYLD_INFO: rebase off/size zero, bind off/size patched once the
+    // stream is appended, weak/lazy/export off/size zero.
+    let mut di = Vec::new();
+    put_u32(0x20, &mut di); // LC_DYLD_INFO
+    put_u32(48, &mut di); // cmdsize
+    put_u32(0, &mut di); // rebase_off
+    put_u32(0, &mut di); // rebase_size
+    put_u32(0, &mut di); // bind_off (patched)
+    put_u32(0, &mut di); // bind_size (patched)
+    for _ in 0..6 {
+        put_u32(0, &mut di); // weak/lazy/export off+size
+    }
+    let di_pos = d.len() as u32;
+    d.extend_from_slice(&di);
 
     let symoff = d.len() as u32;
     let strtab: Vec<u8> = b"\0_Foo\0_Bar\0".to_vec();
@@ -73,6 +88,23 @@ fn build_minimal_dylib() -> Vec<u8> {
     d[st_pos + 8..st_pos + 12].copy_from_slice(&symoff.to_le_bytes());
     d[st_pos + 16..st_pos + 20].copy_from_slice(&stroff.to_le_bytes());
     d[st_pos + 20..st_pos + 24].copy_from_slice(&(strtab.len() as u32).to_le_bytes());
+
+    // bind stream: ordinal 1, symbol name, type pointer, addend 0,
+    // segment 1 offset 0, then DO_BIND. SET_TYPE_IMM carries the type in
+    // its immediate nibble, so there is no operand byte for it.
+    let mut bs: Vec<u8> = vec![0x11]; // SET_DYLIB_ORDINAL_IMM, ordinal 1
+    bs.push(0x40); // SET_SYMBOL_TRAILING_FLAGS
+    bs.extend_from_slice(b"_Foo\0");
+    bs.push(0x50); // SET_TYPE_IMM, type 0 = pointer
+    bs.push(0x60); // SET_ADDEND_SLEB
+    bs.push(0x00);
+    bs.push(0x71); // SET_SEGMENT_AND_OFFSET_ULEB, segment 1, offset 0
+    bs.push(0x00);
+    bs.push(0x90); // DO_BIND
+    let bind_off = d.len() as u32;
+    d.extend_from_slice(&bs);
+    d[di_pos as usize + 16..di_pos as usize + 20].copy_from_slice(&bind_off.to_le_bytes());
+    d[di_pos as usize + 20..di_pos as usize + 24].copy_from_slice(&(bs.len() as u32).to_le_bytes());
     d
 }
 
@@ -199,4 +231,130 @@ fn bundle_env_reads_xml_plist() {
     assert_eq!(b.executable_name.as_deref(), Some("TestApp"));
     assert_eq!(b.ls_environment.len(), 2);
     let _ : Option<Export> = None;
+}
+
+/// A synthetic dylib with real ObjC metadata sections: a method name pool,
+/// a selector reference array and one class whose class_ro_t name points
+/// into the data segment. File layout and vm layout coincide.
+fn build_objc_dylib() -> Vec<u8> {
+    const METHNAME_OFF: u64 = 344;
+    const SELREFS_OFF: u64 = 356;
+    const CLASSLIST_OFF: u64 = 364;
+    const CLASS_OFF: u64 = 372;
+    const RO_OFF: u64 = 412;
+    const NAME_OFF: u64 = 444;
+
+    let mut d = Vec::new();
+    put_u32(0xfeed_facf, &mut d); // magic
+    put_u32(0x0100_0007, &mut d); // cputype x86_64
+    put_u32(3, &mut d); // cpusubtype
+    put_u32(6, &mut d); // MH_DYLIB
+    put_u32(1, &mut d); // ncmds
+    put_u32(312, &mut d); // sizeofcmds: 72 + 3*80
+    put_u32(0, &mut d); // flags
+    put_u32(0, &mut d); // reserved
+
+    let mut seg = Vec::new();
+    put_u32(0x19, &mut seg); // LC_SEGMENT_64
+    put_u32(312, &mut seg); // cmdsize
+    seg.extend_from_slice(b"__TEXT\0\0\0\0\0\0\0\0\0\0"); // segname, 16 bytes
+    put_u32(0, &mut seg);
+    put_u32(0, &mut seg); // vmaddr 0 (u64)
+    let vmsize = 452u64;
+    seg.extend_from_slice(&vmsize.to_le_bytes());
+    seg.extend_from_slice(&0u64.to_le_bytes()); // fileoff
+    seg.extend_from_slice(&vmsize.to_le_bytes()); // filesize
+    put_u32(7, &mut seg); // maxprot
+    put_u32(5, &mut seg); // initprot
+    put_u32(3, &mut seg); // nsects
+    put_u32(0, &mut seg); // flags
+    for (name, addr, size) in [
+        ("__objc_methname", METHNAME_OFF, 12u64),
+        ("__objc_selrefs", SELREFS_OFF, 8),
+        ("__objc_classlist", CLASSLIST_OFF, 8),
+    ] {
+        let mut nb = name.as_bytes().to_vec();
+        nb.resize(16, 0);
+        seg.extend_from_slice(&nb);
+        seg.extend_from_slice(b"__TEXT\0\0\0\0\0\0\0\0\0\0");
+        seg.extend_from_slice(&addr.to_le_bytes()); // section addr (u64)
+        seg.extend_from_slice(&size.to_le_bytes());
+        seg.extend_from_slice(&(addr as u32).to_le_bytes()); // file offset
+        seg.extend_from_slice(&4u32.to_le_bytes()); // align
+        seg.extend_from_slice(&0u32.to_le_bytes()); // reloff
+        seg.extend_from_slice(&0u32.to_le_bytes()); // nreloc
+        seg.extend_from_slice(&0u32.to_le_bytes()); // flags
+        seg.extend_from_slice(&0u32.to_le_bytes()); // reserved1
+        seg.extend_from_slice(&0u32.to_le_bytes()); // reserved2
+        seg.extend_from_slice(&0u32.to_le_bytes()); // reserved3
+    }
+    d.extend_from_slice(&seg);
+    assert_eq!(d.len(), 344);
+
+    d.extend_from_slice(b"alloc\0init\0\0"); // 344..356, method name pool
+    d.extend_from_slice(&METHNAME_OFF.to_le_bytes()); // selrefs[0] -> "alloc"
+    d.extend_from_slice(&CLASS_OFF.to_le_bytes()); // classlist[0]
+    // class_t: isa, super, cache, vtable, data
+    d.extend_from_slice(&[0u8; 32]);
+    d.extend_from_slice(&RO_OFF.to_le_bytes());
+    // class_ro_t: flags, instanceStart, instanceSize, reserved, ivarLayout, name
+    d.extend_from_slice(&[0u8; 24]);
+    d.extend_from_slice(&NAME_OFF.to_le_bytes());
+    d.extend_from_slice(b"MyClass\0");
+    assert_eq!(d.len(), 452);
+    d
+}
+
+#[test]
+fn objc_extracts_classes_and_selectors() {
+    let data = build_objc_dylib();
+    let img = tacho_lib::parse_slice_for_tests(&data, "mem");
+    let info = tacho_lib::macho::objc::extract(&img, &data);
+    assert_eq!(info.classes, vec!["MyClass"]);
+    assert_eq!(info.selectors, vec!["alloc"]);
+    assert_eq!(info.method_names, vec!["alloc", "init"]);
+}
+
+#[test]
+fn chained_pointer_decoding() {
+    use tacho_lib::macho::objc::decode_ptr;
+    // plain pointer, high bits zero
+    assert_eq!(decode_ptr(0x1000), Some(0x1000));
+    // chained rebase: next bits above 36, target in the low 36 bits
+    let chained = (11u64 << 36) | 0x2000;
+    assert_eq!(decode_ptr(chained), Some(0x2000));
+    // top bit set: bind entry, nothing to resolve in-file
+    assert_eq!(decode_ptr(1u64 << 63), None);
+    assert_eq!(decode_ptr(0), None);
+}
+
+#[test]
+fn child_mapping_reports_and_fails_cleanly() {
+    use tacho_lib::macho::loader;
+    let data = build_objc_dylib();
+    let img = tacho_lib::parse_slice_for_tests(&data, "mem");
+    let out = loader::map_in_child(&img, &data).expect("child mapping must succeed");
+    assert!(out.contains("__TEXT"), "report names the segment: {out}");
+
+    let bare = build_minimal_dylib();
+    let img = tacho_lib::parse_slice_for_tests(&bare, "mem");
+    assert!(matches!(
+        loader::map_in_child(&img, &bare),
+        Err(loader::MapError::ChildFailed(_))
+    ));
+}
+
+#[test]
+fn stub_plan_flags_absent_library() {
+    let dir = std::env::temp_dir().join("tacho-stub-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("libTest.dylib");
+    std::fs::write(&lib, build_minimal_dylib()).unwrap();
+    let groups = tacho_lib::scan::stub_plan(&lib, &dir).unwrap();
+    let other = groups
+        .iter()
+        .find(|g| g.lib == "/usr/lib/libOther.dylib")
+        .expect("dependency library shows up as a group");
+    assert!(!other.resolved, "absent dependency is unresolved");
+    assert_eq!(other.symbols, vec!["_Foo"]);
 }
