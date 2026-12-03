@@ -13,7 +13,7 @@
 //!   objc <macho>                     ObjC classes, selectors, metadata pools
 //!   stubs [--root DIR] <macho>       imports that would need stubs
 
-use tacho_lib::{bundle, macho, macho::bridge, sandbox, scan};
+use tacho_lib::{bundle, installer, macho, macho::bridge, sandbox, scan};
 
 use macho::{bind, loader, FatFile, MachError, CPU_X86_64};
 use std::io::Write as _;
@@ -57,6 +57,9 @@ fn main() {
         "sandbox" => cmd_sandbox(&args[1..]),
         "objc" => cmd_objc(&args[1..]),
         "stubs" => cmd_stubs(&args[1..]),
+        "install" => cmd_install(&args[1..]),
+        "launch" => cmd_launch(&args[1..]),
+        "integrate" => cmd_integrate(&args[1..]),
         "--help" | "-h" | "help" => print_usage(),
         _ => die(&format!("unknown command {}", args[0])),
     }
@@ -64,7 +67,7 @@ fn main() {
 
 fn print_usage() {
     outln!(
-        "Usage: tacho <info|imports|exports|env|list-missing|map|run|bridge|sandbox|objc|stubs> [args...]\n\
+        "Usage: tacho <info|imports|exports|env|list-missing|map|run|bridge|sandbox|objc|stubs|install|launch|integrate> [args...]\n\
          \n\
            info <macho>\n\
            imports <macho>\n\
@@ -80,7 +83,12 @@ fn print_usage() {
                                        --call dispatches a message in a child\n\
            sandbox <path> <cmd>        restrict fs access to <path>, then run <cmd>\n\
            objc [-v|--json] <macho>    classes, methods, selectors, metadata pools\n\
-           stubs [--root DIR] <macho>  imports that would need zero-return stubs"
+           stubs [--root DIR] <macho>  imports that would need zero-return stubs
+           install <dmg or .app>       extract (7z) and copy to ~/Tach-O/Applications,
+                                       write a .desktop launcher
+           launch [--lib <dylib>]... <app or macho>
+                                       start an installed app through the loader
+           integrate                   make the GUI the .dmg handler (double-click)"
     );
 }
 
@@ -509,5 +517,96 @@ fn cmd_list_missing(args: &[String]) {
                 outln!("  {e}");
             }
         }
+    }
+}
+
+fn cmd_install(args: &[String]) {
+    if args.is_empty() {
+        die("install: need a .dmg image or an .app bundle");
+    }
+    let src = PathBuf::from(&args[0]);
+    let (apps_root, desktop_dir) = installer::default_paths();
+    match installer::install(&src, &apps_root, &desktop_dir, "tacho") {
+        Ok(o) => {
+            outln!("installed {} ({})", o.name, o.app_dir.display());
+            outln!("launcher: {}", o.desktop_path.display());
+        }
+        Err(f) => {
+            for l in &f.log {
+                outln!("{l}");
+            }
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_launch(args: &[String]) {
+    let mut libs: Vec<String> = Vec::new();
+    let mut file = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--lib" => libs.push(it.next().cloned().unwrap_or_default()),
+            other => file = Some(other.to_string()),
+        }
+    }
+    let Some(f) = file else { die("launch: need an .app bundle or a Mach-O") };
+    let p = PathBuf::from(&f);
+    // .app bundles: start Contents/MacOS/<CFBundleExecutable> and pick up
+    // the bundle's own frameworks plus its LSEnvironment
+    if installer::is_app_dir(&p) {
+        let b = match bundle::load_bundle(&p) {
+            Ok(b) => b,
+            Err(e) => die(&format!("launch: {e}")),
+        };
+        for (k, v) in &b.ls_environment {
+            std::env::set_var(k, v);
+        }
+        let fw = p.join("Contents/Frameworks");
+        if fw.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&fw) {
+                for e in rd.filter_map(|e| e.ok()) {
+                    let path = e.path();
+                    if path.extension().map(|x| x == "dylib").unwrap_or(false) {
+                        libs.push(path.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        let Some(exec) = b.executable_path else {
+            die("launch: bundle has no main executable");
+        };
+        return launch_exec(&exec, &libs);
+    }
+    launch_exec(&p, &libs)
+}
+
+fn launch_exec(exec: &PathBuf, libs: &[String]) {
+    let (data, img) = load_any(exec);
+    let mut deps: Vec<(macho::Image, Vec<u8>)> = Vec::new();
+    for l in libs {
+        let path = PathBuf::from(l);
+        if path.exists() {
+            let (dd, di) = load_any(&path);
+            deps.push((di, dd));
+        } else {
+            outln!("launch: dependency {} not found, skipping", path.display());
+        }
+    }
+    match loader::run_with_closure(&img, &data, &deps) {
+        Ok(code) => outln!("guest exited with status {code}"),
+        Err(e) => die(&format!("launch: {e}")),
+    }
+}
+
+fn cmd_integrate(_args: &[String]) {
+    let (_, desktop_dir) = installer::default_paths();
+    match installer::integrate_gui(&desktop_dir, "tach-o-gui") {
+        Ok(p) => outln!(
+            "registered {} as the .dmg handler (double-click in the file \
+             manager now opens the Tach-O GUI)",
+            p.display()
+        ),
+        Err(e) => die(&format!("integrate: {e}")),
     }
 }
