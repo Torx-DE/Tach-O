@@ -21,6 +21,8 @@ pub struct MethodEntry {
 #[derive(Clone, Debug)]
 pub struct ClassInfo {
     pub name: String,
+    /// vmaddr of the class_t structure
+    pub vmaddr: u64,
     pub methods: Vec<MethodEntry>,
 }
 
@@ -28,6 +30,8 @@ pub struct ClassInfo {
 pub struct ObjcInfo {
     pub classes: Vec<ClassInfo>,
     pub selectors: Vec<String>,
+    /// (selector string, its vmaddr) in selrefs order
+    pub selector_addrs: Vec<(String, u64)>,
     pub method_names: Vec<String>,
     pub methtype_count: usize,
     pub has_classlist: bool,
@@ -42,6 +46,18 @@ pub fn vm_to_off(img: &Image, vmaddr: u64) -> Option<u64> {
             if off < seg.fileoff + seg.filesize {
                 return Some(off);
             }
+        }
+    }
+    None
+}
+
+/// file offset to vmaddr, the inverse mapping. Class addresses and
+/// selector addresses are handed to the bridge as vmaddrs so a mapped
+/// image can translate them with its slide.
+pub fn off_to_vm(img: &Image, off: u64) -> Option<u64> {
+    for seg in &img.segments {
+        if off >= seg.fileoff && off < seg.fileoff + seg.filesize {
+            return Some(seg.vmaddr + (off - seg.fileoff));
         }
     }
     None
@@ -192,7 +208,9 @@ pub fn extract(img: &Image, data: &[u8]) -> ObjcInfo {
                             Some(ml) => parse_method_list(img, data, ml),
                             None => Vec::new(),
                         };
-                        info.classes.push(ClassInfo { name, methods });
+                        let vmaddr =
+                            off_to_vm(img, cls_off).unwrap_or(0);
+                        info.classes.push(ClassInfo { name, vmaddr, methods });
                     }
                 }
             }
@@ -204,7 +222,12 @@ pub fn extract(img: &Image, data: &[u8]) -> ObjcInfo {
         if let Some(off) = vm_to_off(img, addr) {
             for i in 0..(size / 8) {
                 if let Some(sel) = field_cstr(img, data, off + i * 8) {
-                    info.selectors.push(sel);
+                    info.selectors.push(sel.clone());
+                    // the string's own vmaddr, for the bridge's selector table
+                    if let Some(str_off) = field_off(img, data, off + i * 8) {
+                        let vm = off_to_vm(img, str_off).unwrap_or(0);
+                        info.selector_addrs.push((sel, vm));
+                    }
                 }
             }
         }
