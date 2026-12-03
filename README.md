@@ -86,6 +86,18 @@ src/sandbox.rs         Landlock ruleset builder
 tests/integration.rs   tests on synthetic fixtures
 ```
 
+## Installing apps, desktop style
+
+`tacho-gui` is the Cutefish-style installer (dark mode): drop a .dmg on
+the window (or pick one), it extracts with 7z, copies the .app bundle to
+`~/Tach-O/Applications` and writes a `.desktop` launcher to
+`~/.local/share/applications` that starts the app through the loader —
+so installed apps appear in the normal application menu. One-time setup:
+`tacho integrate` registers the GUI as the `.dmg` handler for Dolphin
+and other freedesktop file managers. Failures surface the installer's
+full operation log in a copyable pane. Headless equivalent:
+`tacho install <dmg or .app>`.
+
 ## Status and roadmap
 
 The loader milestones are in place: fixups (classic + chained), a

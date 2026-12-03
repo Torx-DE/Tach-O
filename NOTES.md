@@ -44,6 +44,20 @@ in the reef tree, not guessed from documentation.
   class method lists resolve empty because the ro-data name/method
   pointers are chained binds we cannot follow in-file yet).
 
+## Installer and desktop integration
+
+- `installer.rs`: .dmg extraction via p7zip (7z/7za/7zr autodetect),
+  .app discovery inside the image, bundle copy to ~/Tach-O/Applications,
+  freedesktop `.desktop` launcher generation with shell-quoted Exec
+  lines, and the GUI's `application/x-apple-diskimage` association
+- every step appends to an operation log; the GUI shows it copyable on
+  failure (Cutefish-style error surfacing), the CLI prints it
+- `tach-o launch` resolves a bundle's CFBundleExecutable, exports its
+  LSEnvironment and picks up Contents/Frameworks/*.dylib into the
+  dependency closure
+- `tach-o-gui` (eframe): dark Cutefish palette, drag-and-drop install,
+  spinner, success card, error log with clipboard copy via arboard
+
 ## Milestones landed since the first dissection
 
 - Bind interpreter rewritten to dyld's real opcode semantics (the first
