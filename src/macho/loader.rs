@@ -19,6 +19,12 @@ extern "C" {
         off: i64,
     ) -> *mut u8;
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+    fn fork() -> i32;
+    fn pipe(fds: *mut i32) -> i32;
+    fn syscall(num: i64, ...) -> i64;
+    fn close(fd: i32) -> i32;
+    fn waitpid(pid: i32, status: *mut i32, opts: i32) -> i32;
+    fn _exit(code: i32) -> !;
 }
 
 const PROT_READ: i32 = 1;
@@ -33,6 +39,8 @@ pub enum MapError {
     MmapFailed(i32),
     MprotectFailed(i32),
     NoSegments,
+    ChildFailed(i32),
+    PipeFailed(i32),
 }
 
 impl fmt::Display for MapError {
@@ -43,6 +51,10 @@ impl fmt::Display for MapError {
                 write!(f, "mprotect failed (errno {e})")
             }
             MapError::NoSegments => write!(f, "image has no loadable segments"),
+            MapError::ChildFailed(code) => {
+                write!(f, "child mapper exited with status {code}")
+            }
+            MapError::PipeFailed(e) => write!(f, "pipe failed (errno {e})"),
         }
     }
 }
@@ -164,6 +176,10 @@ fn prot_str(p: i32) -> &'static str {
 /// Human-readable dump of a dry run.
 pub fn report(img: &Image, data: &[u8]) -> Result<String, MapError> {
     let m = map_image(img, data)?;
+    Ok(format_report(&m))
+}
+
+fn format_report(m: &MappedImage) -> String {
     let mut s = String::new();
     s.push_str(&format!(
         "mapped {} bytes at 0x{:x} (slide 0x{:x})\n",
@@ -179,5 +195,68 @@ pub fn report(img: &Image, data: &[u8]) -> Result<String, MapError> {
             prot_str(seg.prot)
         ));
     }
-    Ok(s)
+    s
+}
+
+/// Run the mapping inside a forked child and get its report back over a
+/// pipe. This is the shape the real loader will take: the child ends up
+/// owning the mapped image and eventually jumps to the entry point, while
+/// the parent stays clean for the next attempt. Nothing is executed yet;
+/// the child maps, reports and exits.
+pub fn map_in_child(img: &Image, data: &[u8]) -> Result<String, MapError> {
+    let mut fds = [0i32; 2];
+    if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(MapError::PipeFailed(
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+        ));
+    }
+    let (rd, wr) = (fds[0], fds[1]);
+    let pid = unsafe { fork() };
+    if pid < 0 {
+        return Err(MapError::PipeFailed(
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+        ));
+    }
+    if pid == 0 {
+        // child: map, write the report or an error string, then exit
+        unsafe { close(rd) };
+        let text = match map_image(img, data) {
+            Ok(m) => format_report(&m),
+            Err(e) => format!("error: {e}"),
+        };
+        let bytes = text.as_bytes();
+        let mut done = 0usize;
+        while done < bytes.len() {
+            // SYS_write = 1 on x86_64
+            let n = unsafe {
+                syscall(1, wr, bytes[done..].as_ptr(), bytes.len() - done)
+            };
+            if n <= 0 {
+                break;
+            }
+            done += n as usize;
+        }
+        unsafe { close(wr) };
+        unsafe { _exit(if text.starts_with("error:") { 1 } else { 0 }) };
+    }
+    unsafe { close(wr) };
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        // SYS_read = 0 on x86_64
+        let n = unsafe { syscall(0, rd, tmp.as_mut_ptr(), tmp.len()) };
+        if n <= 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n as usize]);
+    }
+    unsafe { close(rd) };
+    let mut status = 0i32;
+    unsafe { waitpid(pid, &mut status, 0) };
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    if text.starts_with("error:") {
+        Err(MapError::ChildFailed(status))
+    } else {
+        Ok(text)
+    }
 }
