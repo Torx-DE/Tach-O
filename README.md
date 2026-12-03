@@ -33,6 +33,10 @@ growing into a full loader.
   in with its requested protection and reports the layout
 - Sandbox: a Landlock ruleset builder using raw syscalls, applied to the
   current process before spawning a command (needs kernel 5.13+)
+- ObjC metadata: class names, selectors and string pools, with pointer
+  decoding for both plain and chained-fixups images
+- Stub planning: imports from absent libraries, listed per library as the
+  set a future runtime would satisfy with zero-return stubs
 
 ## Build
 
@@ -53,7 +57,10 @@ tacho exports --symtab <m>    # exports from LC_SYMTAB
 tacho env <app.app>           # CFBundleIdentifier, CFBundleExecutable, LSEnvironment
 tacho list-missing [--root DIR] [--json] <program or .app>
 tacho map <macho>             # segment mapping dry run
+tacho map --child <macho>     # same, inside a forked child process
 tacho sandbox <path> <cmd>    # restrict fs access to <path>, run <cmd>
+tacho objc <macho>            # ObjC classes, selectors, metadata pools
+tacho stubs <macho>           # imports that would need zero-return stubs
 ```
 
 Example, reproducing reef's dependency closure for one of its frameworks:
@@ -70,7 +77,8 @@ src/lib.rs             library root
 src/macho/mod.rs       Mach-O and fat archive parsing, load commands
 src/macho/bind.rs      rebase/bind opcodes, chained fixups, ordinals
 src/macho/exports.rs   standard trie, reef variant trie, LC_SYMTAB
-src/macho/loader.rs    segment mapping dry run
+src/macho/loader.rs    segment mapping dry run, child-process mapping
+src/macho/objc.rs      ObjC class and selector extraction
 src/plist.rs           XML Info.plist reader
 src/bundle.rs          .app resolution, path expansion, shim root mapping
 src/scan.rs            dependency closure analyzer (text and JSON)
@@ -80,9 +88,9 @@ tests/integration.rs   tests on synthetic fixtures
 
 ## Status and roadmap
 
-1. Segment mapping in a child process plus entry transfer (the loader proper)
-2. ObjC runtime bridging: classes, selectors, categories, with zero-return
-   stubbing for absent symbols
+1. Entry transfer: jump into a mapped image inside the child process
+2. ObjC runtime bridging: use the extracted class and selector data to
+   build a runtime bridge, backed by zero-return stubs for absent symbols
 3. A host bridge compatible with the `reef_appkit_host_interface` vtable so
    shim frameworks can render through Wayland and EGL
 4. Avahi, RealtimeKit and journald service integration
