@@ -52,6 +52,7 @@ fn main() {
         "env" => cmd_env(&args[1..]),
         "list-missing" => cmd_list_missing(&args[1..]),
         "map" => cmd_map(&args[1..]),
+        "run" => cmd_run(&args[1..]),
         "sandbox" => cmd_sandbox(&args[1..]),
         "objc" => cmd_objc(&args[1..]),
         "stubs" => cmd_stubs(&args[1..]),
@@ -62,7 +63,7 @@ fn main() {
 
 fn print_usage() {
     outln!(
-        "Usage: tacho <info|imports|exports|env|list-missing|map|sandbox|objc|stubs> [args...]\n\
+        "Usage: tacho <info|imports|exports|env|list-missing|map|run|sandbox|objc|stubs> [args...]\n\
          \n\
            info <macho>\n\
            imports <macho>\n\
@@ -70,8 +71,9 @@ fn print_usage() {
            env <app.app>\n\
            list-missing [--root DIR] [--json] <program or .app>\n\
            map [--child] <macho>       segment mapping dry run, optionally forked\n\
+           run <macho>                 map, rebase and jump to entry in a child\n\
            sandbox <path> <cmd>        restrict fs access to <path>, then run <cmd>\n\
-           objc <macho>                classes, selectors and metadata pools\n\
+           objc [-v|--json] <macho>    classes, methods, selectors, metadata pools\n\
            stubs [--root DIR] <macho>  imports that would need zero-return stubs"
     );
 }
@@ -102,12 +104,35 @@ fn cmd_map(args: &[String]) {
 }
 
 fn cmd_objc(args: &[String]) {
+    let mut verbose = false;
+    let mut json = false;
+    let mut file = None;
+    for a in args {
+        match a.as_str() {
+            "-v" | "--verbose" => verbose = true,
+            "--json" => json = true,
+            other => file = Some(other.to_string()),
+        }
+    }
+    let Some(f) = file else { die("objc: need a file") };
+    let (data, img) = load_any(Path::new(&f));
+    let info = macho::objc::extract(&img, &data);
+    if json {
+        outln!("{}", info.to_json());
+    } else {
+        outln!("{}", info.report(verbose));
+    }
+}
+
+fn cmd_run(args: &[String]) {
     if args.is_empty() {
-        die("objc: need a file");
+        die("run: need a file");
     }
     let (data, img) = load_any(Path::new(&args[0]));
-    let info = macho::objc::extract(&img, &data);
-    outln!("{}", info.report());
+    match loader::run_in_child(&img, &data) {
+        Ok(code) => outln!("guest exited with status {code}"),
+        Err(e) => die(&format!("run: {e}")),
+    }
 }
 
 fn cmd_stubs(args: &[String]) {
