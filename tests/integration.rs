@@ -1155,3 +1155,63 @@ fn installer_quotes_paths_for_desktop_exec() {
     let q2 = installer::exec_quote(std::path::Path::new("/tmp/a\"b"));
     assert_eq!(q2, "\"/tmp/a\\\"b\"");
 }
+
+#[test]
+fn installer_preserves_framework_symlinks() {
+    use tacho_lib::installer;
+    let tmp = std::env::temp_dir().join(format!("tacho-inst4-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    // bundle with a framework-versioned symlink layout, like every macOS
+    // framework: Versions/Current -> A plus top-level links into it
+    let app = tmp.join("Link.app");
+    std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+    std::fs::write(
+        app.join("Contents/Info.plist"),
+        r#"<?xml version="1.0"?>
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>Link</string>
+<key>CFBundleExecutable</key><string>link-bin</string>
+</dict></plist>"#,
+    )
+    .unwrap();
+    std::fs::write(app.join("Contents/MacOS/link-bin"), b"fake").unwrap();
+    let fw = app.join("Contents/Frameworks/Fw.framework");
+    std::fs::create_dir_all(fw.join("Versions/A/Resources")).unwrap();
+    std::fs::write(fw.join("Versions/A/Fw"), b"lib").unwrap();
+    std::fs::write(fw.join("Versions/A/Resources/Info.plist"), b"<plist/>").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("A", fw.join("Versions/Current")).unwrap();
+        std::os::unix::fs::symlink("Versions/Current/Fw", fw.join("Fw")).unwrap();
+        std::os::unix::fs::symlink(
+            "Versions/Current/Resources",
+            fw.join("Resources"),
+        )
+        .unwrap();
+    }
+    let apps = tmp.join("Tach-O/Applications");
+    let out =
+        installer::install(&app, &apps, &tmp.join("share/applications"), "tacho")
+            .expect("install with symlinks ok");
+    #[cfg(unix)]
+    {
+        let installed = apps.join("Link.app/Contents/Frameworks/Fw.framework");
+        // links preserved as links, not resolved into copies
+        let md = std::fs::symlink_metadata(installed.join("Fw")).unwrap();
+        assert!(md.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_link(installed.join("Fw")).unwrap(),
+            std::path::PathBuf::from("Versions/Current/Fw")
+        );
+        assert_eq!(
+            std::fs::read_link(installed.join("Versions/Current")).unwrap(),
+            std::path::PathBuf::from("A")
+        );
+        // and the links still resolve to the real payload
+        assert_eq!(std::fs::read(installed.join("Fw")).unwrap(), b"lib");
+        assert_eq!(
+            std::fs::read(installed.join("Resources/Info.plist")).unwrap(),
+            b"<plist/>"
+        );
+    }
+}

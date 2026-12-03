@@ -204,13 +204,29 @@ pub fn is_app_dir(p: &Path) -> bool {
 }
 
 /// Recursive directory copy (std::fs::copy_dir_all is not stable yet).
+/// Symlinks are recreated as symlinks rather than copied through:
+/// macOS bundles version frameworks with links (Foo.framework/Foo ->
+/// Versions/Current/Foo, Versions/Current -> A), and `fs::copy`
+/// rejects them while copying through directory links could recurse.
 pub fn copy_tree(src: &Path, dest: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dest)?;
     for e in std::fs::read_dir(src)? {
         let e = e?;
         let from = e.path();
         let to = dest.join(e.file_name());
-        if e.file_type()?.is_dir() {
+        let ft = e.file_type()?;
+        if ft.is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = std::fs::read_link(&from)?;
+                let _ = std::fs::remove_file(&to);
+                std::os::unix::fs::symlink(&target, &to)?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::copy(&from, &to)?;
+            }
+        } else if ft.is_dir() {
             copy_tree(&from, &to)?;
         } else {
             std::fs::copy(&from, &to)?;
