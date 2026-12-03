@@ -4,6 +4,8 @@
 //! distributed by Apple under APSL; the constants here were written from the
 //! publicly documented structure layouts).
 
+pub mod bind;
+pub mod exports;
 
 
 use std::fmt;
