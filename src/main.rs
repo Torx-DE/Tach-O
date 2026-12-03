@@ -8,8 +8,10 @@
 //!                                    (what reef exports into the process)
 //!   list-missing [--root DIR] [--json] <program-or-.app>
 //!                                    dependency closure and absent libraries
-//!   map <macho>                      segment mapping dry run
+//!   map [--child] <macho>            segment mapping dry run, optionally forked
 //!   sandbox <path> <cmd>             landlock fs restriction, then run
+//!   objc <macho>                     ObjC classes, selectors, metadata pools
+//!   stubs [--root DIR] <macho>       imports that would need stubs
 
 use tacho_lib::{bundle, macho, sandbox, scan};
 
@@ -51,6 +53,8 @@ fn main() {
         "list-missing" => cmd_list_missing(&args[1..]),
         "map" => cmd_map(&args[1..]),
         "sandbox" => cmd_sandbox(&args[1..]),
+        "objc" => cmd_objc(&args[1..]),
+        "stubs" => cmd_stubs(&args[1..]),
         "--help" | "-h" | "help" => print_usage(),
         _ => die(&format!("unknown command {}", args[0])),
     }
@@ -58,26 +62,85 @@ fn main() {
 
 fn print_usage() {
     outln!(
-        "Usage: tacho <info|imports|exports|env|list-missing|map|sandbox> [args...]\n\
+        "Usage: tacho <info|imports|exports|env|list-missing|map|sandbox|objc|stubs> [args...]\n\
          \n\
            info <macho>\n\
            imports <macho>\n\
            exports <macho>\n\
            env <app.app>\n\
            list-missing [--root DIR] [--json] <program or .app>\n\
-           map <macho>            segment mapping dry run\n\
-           sandbox <path> <cmd>   restrict fs access to <path>, then run <cmd>"
+           map [--child] <macho>       segment mapping dry run, optionally forked\n\
+           sandbox <path> <cmd>        restrict fs access to <path>, then run <cmd>\n\
+           objc <macho>                classes, selectors and metadata pools\n\
+           stubs [--root DIR] <macho>  imports that would need zero-return stubs"
     );
 }
 
 fn cmd_map(args: &[String]) {
-    if args.is_empty() {
-        die("map: need a file");
+    let mut child = false;
+    let mut file = None;
+    for a in args {
+        match a.as_str() {
+            "--child" => child = true,
+            other => file = Some(other.to_string()),
+        }
     }
-    let (data, img) = load_any(Path::new(&args[0]));
-    match loader::report(&img, &data) {
+    let Some(f) = file else { die("map: need a file") };
+    let (data, img) = load_any(Path::new(&f));
+    let res = if child {
+        match loader::map_in_child(&img, &data) {
+            Ok(s) => Ok(s),
+            Err(e) => die(&format!("map: {e}")),
+        }
+    } else {
+        loader::report(&img, &data)
+    };
+    match res {
         Ok(s) => outln!("{s}"),
         Err(e) => die(&format!("map: {e}")),
+    }
+}
+
+fn cmd_objc(args: &[String]) {
+    if args.is_empty() {
+        die("objc: need a file");
+    }
+    let (data, img) = load_any(Path::new(&args[0]));
+    let info = macho::objc::extract(&img, &data);
+    outln!("{}", info.report());
+}
+
+fn cmd_stubs(args: &[String]) {
+    let mut root = PathBuf::from("/usr/lib/cutefish-reef");
+    let mut file = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--root" => {
+                root = PathBuf::from(it.next().expect("--root needs a value"));
+            }
+            other => file = Some(other.to_string()),
+        }
+    }
+    let Some(f) = file else { die("stubs: need a file") };
+    let groups = match scan::stub_plan(Path::new(&f), &root) {
+        Ok(g) => g,
+        Err(e) => die(&format!("stubs: {e}")),
+    };
+    for g in &groups {
+        if g.resolved {
+            let tag = if g.via_shim { " (shim)" } else { "" };
+            outln!("{}: resolved{tag}", g.lib);
+        } else {
+            outln!(
+                "{}: absent, {} import(s) would be stubbed",
+                g.lib,
+                g.symbols.len()
+            );
+            for sym in &g.symbols {
+                outln!("  stub: {sym} -> zero-return");
+            }
+        }
     }
 }
 

@@ -136,6 +136,69 @@ pub fn list_missing(root: &Path, shim_root: &Path) -> Report {
     report
 }
 
+/// Stub planning: group an image's imports by library and mark which ones
+/// would have to come from a zero-return stub because the library is absent
+/// on this system.
+pub struct StubGroup {
+    pub lib: String,
+    pub resolved: bool,
+    pub via_shim: bool,
+    pub symbols: Vec<String>,
+}
+
+pub fn stub_plan(path: &Path, shim_root: &Path) -> Result<Vec<StubGroup>, MachError> {
+    let (data, img) = load_image(path)?;
+    let imports = bind::collect_imports(&img, &data);
+    let mut by_lib: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for imp in &imports {
+        let lib = bind::ordinal_name(imp.lib_ordinal, &img, &[]);
+        by_lib.entry(lib).or_default().push(imp.name.clone());
+    }
+
+    // resolution status per dependency install name
+    let loader_dir = path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut status: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+    for dep in &img.dylibs {
+        let mut resolved = false;
+        for c in expand_install_name(&dep.name, &img.rpaths, &loader_dir, None) {
+            if c.exists() {
+                resolved = true;
+                break;
+            }
+        }
+        let mut via_shim = false;
+        if !resolved {
+            for c in shim_candidates(&dep.name, shim_root) {
+                if c.exists() {
+                    resolved = true;
+                    via_shim = true;
+                    break;
+                }
+            }
+        }
+        status.insert(dep.name.clone(), (resolved, via_shim));
+    }
+
+    let mut out = Vec::new();
+    for (lib, mut syms) in by_lib {
+        // special ordinals (self, flat/weak lookup) fall back to the host;
+        // unknown libraries are treated as present so we do not invent stubs
+        let (resolved, via_shim) = status.get(&lib).copied().unwrap_or((true, false));
+        syms.sort();
+        syms.dedup();
+        out.push(StubGroup {
+            lib,
+            resolved,
+            via_shim,
+            symbols: syms,
+        });
+    }
+    Ok(out)
+}
+
 impl Report {
     pub fn to_json(&self) -> String {
         use std::fmt::Write as _;
