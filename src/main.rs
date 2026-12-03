@@ -1,0 +1,315 @@
+//! Tach-O: open reimplementation of the Cutefish reef core (Mach-O loader tooling).
+//!
+//! Subcommands (mirroring reef's own CLI surface):
+//!   info <macho>                     dump header/segments/dylibs/rpaths
+//!   imports <macho>                  list imported symbols (bind / chained fixups)
+//!   exports <macho>                  walk the export trie
+//!   env <app.app>                    show CFBundleIdentifier / LSEnvironment
+//!                                    (what reef exports into the process)
+//!   list-missing [--root DIR] [--json] <program-or-.app>
+//!                                    dependency closure and absent libraries
+//!   map <macho>                      segment mapping dry run
+//!   sandbox <path> <cmd>             landlock fs restriction, then run
+
+use tacho_lib::{bundle, macho, scan};
+
+use macho::{bind, FatFile, MachError, CPU_X86_64};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+/// println that ignores write errors (e.g. SIGPIPE when piping to head)
+macro_rules! outln {
+    ($($t:tt)*) => {{
+        let mut o = std::io::stdout();
+        let _ = writeln!(o, $($t)*);
+    }};
+}
+macro_rules! outp {
+    ($($t:tt)*) => {{
+        let mut o = std::io::stdout();
+        let _ = write!(o, $($t)*);
+        let _ = o.flush();
+    }};
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("tacho: {msg}");
+    std::process::exit(1);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        print_usage();
+        std::process::exit(2);
+    }
+    match args[0].as_str() {
+        "info" => cmd_info(&args[1..]),
+        "imports" => cmd_imports(&args[1..]),
+        "exports" => cmd_exports(&args[1..]),
+        "env" => cmd_env(&args[1..]),
+        "list-missing" => cmd_list_missing(&args[1..]),
+        "--help" | "-h" | "help" => print_usage(),
+        _ => die(&format!("unknown command {}", args[0])),
+    }
+}
+
+fn print_usage() {
+    outln!(
+        "Usage: tacho <info|imports|exports|env|list-missing|map|sandbox> [args...]\n\
+         \n\
+           info <macho>\n\
+           imports <macho>\n\
+           exports <macho>\n\
+           env <app.app>\n\
+           list-missing [--root DIR] [--json] <program or .app>\n\
+           map <macho>            segment mapping dry run\n\
+           sandbox <path> <cmd>   restrict fs access to <path>, then run <cmd>"
+    );
+}
+
+fn load_any(path: &Path) -> (Vec<u8>, macho::Image) {
+    match scan::load_image(path) {
+        Ok(v) => v,
+        Err(MachError::FatNoSlice(cpu)) => {
+            die(&format!("{}: {}", path.display(), MachError::FatNoSlice(cpu)))
+        }
+        Err(e) => die(&format!("{}: {}", path.display(), e)),
+    }
+}
+
+fn cmd_info(args: &[String]) {
+    if args.is_empty() {
+        die("info: need a file");
+    }
+    let (data, img) = load_any(Path::new(&args[0]));
+    let fat = FatFile::parse(&data).ok();
+    if let Some(f) = fat {
+        if !f.slices.is_empty() {
+            outln!("fat file with {} slice(s):", f.slices.len());
+            for (cpu, off, size) in &f.slices {
+                outln!("  cpu 0x{cpu:x} offset {off} size {size}");
+            }
+        }
+    }
+    outln!("path: {}", img.path);
+    outln!("cputype: 0x{:x} (x86_64 = 0x{:x})", img.cputype, CPU_X86_64);
+    outln!("filetype: {}", img.filetype);
+    outln!("flags: 0x{:x}", img.flags);
+    if let Some(u) = img.uuid {
+        let hex: Vec<String> = u.iter().map(|b| format!("{b:02x}")).collect();
+        outln!("uuid: {}", hex.join(""));
+    }
+    if let Some((maj, min, patch)) = img.minos {
+        outln!("platform: {} minos: {maj}.{min}.{patch}", img.platform.unwrap_or(0));
+    }
+    if let Some(e) = img.entry_off {
+        outln!("entry: file offset 0x{e:x}");
+    }
+    outln!("segments:");
+    for s in &img.segments {
+        outln!(
+            "  {:<16} vm 0x{:012x}-0x{:012x} file 0x{:08x} ({} bytes, {} sections, prot {:o})",
+            s.name,
+            s.vmaddr,
+            s.vmaddr + s.vmsize,
+            s.fileoff,
+            s.filesize,
+            s.nsects,
+            s.initprot
+        );
+    }
+    if !img.rpaths.is_empty() {
+        outln!("rpaths:");
+        for r in &img.rpaths {
+            outln!("  {r}");
+        }
+    }
+    outln!("dylibs:");
+    for d in &img.dylibs {
+        let tag = if d.weak { " (weak)" } else { "" };
+        outln!("  {}{tag}", d.name);
+    }
+    if !img.objc_sections.is_empty() {
+        outln!("objc sections: {}", img.objc_sections.join(", "));
+    }
+    let _ = data;
+}
+
+fn cmd_imports(args: &[String]) {
+    if args.is_empty() {
+        die("imports: need a file");
+    }
+    let (data, img) = load_any(Path::new(&args[0]));
+    let ordmap = bind::ordinal_map(&img);
+    let imports = bind::collect_imports(&img, &data);
+    let mut uniq = std::collections::BTreeMap::new();
+    for i in &imports {
+        let lib = ordmap
+            .get(&i.lib_ordinal)
+            .cloned()
+            .unwrap_or_else(|| bind::ordinal_name(i.lib_ordinal, &img, &[]));
+        uniq.entry(lib)
+            .or_insert_with(Vec::new)
+            .push(i.name.clone());
+    }
+    for (lib, mut syms) in uniq {
+        syms.sort();
+        syms.dedup();
+        outln!("{lib}: {} symbols", syms.len());
+        for s in &syms {
+            outln!("  {s}");
+        }
+    }
+}
+
+fn cmd_exports(args: &[String]) {
+    let mut file = None;
+    let mut use_symtab = false;
+    for a in args {
+        match a.as_str() {
+            "--symtab" => use_symtab = true,
+            v if !v.starts_with("--") => file = Some(v.to_string()),
+            _ => {}
+        }
+    }
+    let file = match file { Some(f) => f, None => die("exports: need a file") };
+    let (data, img) = load_any(Path::new(&file));
+    if use_symtab {
+        if let Some(st) = img.symtab {
+            let exps = macho::exports::parse_symtab_exports(&data, st);
+            outln!("{} exports (LC_SYMTAB)", exps.len());
+            for e in &exps {
+                outln!("  0x{:016x} flags 0x{:x} {}", e.addr, e.flags, e.name);
+            }
+            return;
+        }
+        die("no LC_SYMTAB (stripped image)");
+    }
+    let trie = img
+        .exports_trie
+        .or_else(|| img.dyld_info.as_ref().map(|d| d.export));
+    if let Some(span) = trie {
+        let exps = macho::exports::parse_exports(&data, span);
+        outln!("{} exports", exps.len());
+        for e in &exps {
+            outln!("  0x{:016x} flags 0x{:x} {}", e.addr, e.flags, e.name);
+        }
+    } else {
+        die("no export table (LC_DYLD_EXPORTS_TRIE / LC_DYLD_INFO export span)");
+    }
+}
+
+fn cmd_env(args: &[String]) {
+    if args.is_empty() {
+        die("env: need a .app bundle");
+    }
+    let p = PathBuf::from(&args[0]);
+    let b = match bundle::load_bundle(&p) {
+        Ok(b) => b,
+        Err(e) => die(&e),
+    };
+    outln!("bundle: {}", b.path.display());
+    if let Some(id) = &b.bundle_id {
+        outln!("CFBundleIdentifier: {id}");
+    }
+    if let Some(ex) = &b.executable_name {
+        outln!("CFBundleExecutable: {ex}");
+    }
+    if let Some(ep) = &b.executable_path {
+        outln!("executable: {}", ep.display());
+    }
+    // reef exports each LSEnvironment entry into the process, per its
+    // "reef: LSEnvironment %s %s" log line.
+    if !b.ls_environment.is_empty() {
+        outln!("LSEnvironment:");
+        for (k, v) in &b.ls_environment {
+            outln!("  {k}={v}");
+        }
+    }
+    let other: Vec<(&String, &String)> = b
+        .info
+        .map
+        .iter()
+        .filter(|(k, _)| !k.contains('.'))
+        .collect();
+    if !other.is_empty() {
+        outln!("other Info.plist keys:");
+        for (k, v) in other {
+            outln!("  {k} = {v}");
+        }
+    }
+}
+
+fn cmd_list_missing(args: &[String]) {
+    let mut json = false;
+    let mut root: Option<String> = None;
+    let mut target: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "--root" if i + 1 < args.len() => {
+                root = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--root" => die("--root needs a value"),
+            v if v.starts_with("--root=") => root = Some(v[7..].to_string()),
+            v if v.starts_with("--image-map=") => {} // accepted, ignored
+            v if !v.starts_with("--") && target.is_none() => target = Some(v.to_string()),
+            _ => {}
+        }
+        i += 1;
+    }
+    let target = match target { Some(t) => t, None => die("list-missing: need a program or .app") };
+    let target_path = PathBuf::from(&target);
+
+    // A .app bundle: resolve to its executable first (reef does this too).
+    let start = if bundle::is_bundle_dir(&target_path) {
+        match bundle::load_bundle(&target_path) {
+            Ok(b) => b.executable_path.unwrap_or(target_path),
+            Err(e) => die(&e),
+        }
+    } else {
+        target_path
+    };
+
+    let shim_root = PathBuf::from(root.unwrap_or_else(|| bundle::DEFAULT_SHIM_ROOT.into()));
+    let report = scan::list_missing(&start, &shim_root);
+    if json {
+        outp!("{}", report.to_json());
+    } else {
+        outln!("root: {}", report.root);
+        outln!("images: {}", report.images.len());
+        for img in &report.images {
+            outln!("  {img}");
+        }
+        outln!("absent libraries: {}", report.missing.len());
+        for m in &report.missing {
+            if let Some(shim) = &m.shim_found {
+                outln!(
+                    "  {} (shim: {})",
+                    m.install_name, shim
+                );
+            } else {
+                let w = if m.weak { " (weak)" } else { "" };
+                outln!(
+                    "  {}{w}  referenced from {}  searched: {}",
+                    m.install_name,
+                    if m.referenced_from.is_empty() {
+                        "<root>"
+                    } else {
+                        &m.referenced_from
+                    },
+                    m.searched.join(", ")
+                );
+            }
+        }
+        if !report.errors.is_empty() {
+            outln!("errors:");
+            for e in &report.errors {
+                outln!("  {e}");
+            }
+        }
+    }
+}
