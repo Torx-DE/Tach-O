@@ -5,6 +5,7 @@
 //! publicly documented structure layouts).
 
 pub mod bind;
+pub mod bridge;
 pub mod exports;
 pub mod loader;
 pub mod objc;
