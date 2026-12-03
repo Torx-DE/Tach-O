@@ -33,9 +33,10 @@ growing into a full loader.
   in with its requested protection and reports the layout
 - Sandbox: a Landlock ruleset builder using raw syscalls, applied to the
   current process before spawning a command (needs kernel 5.13+)
-- ObjC metadata: class names, per-class method lists with IMP addresses
-  (relative and classic encodings), selectors and string pools, with
-  pointer decoding for both plain and chained-fixups images
+- ObjC runtime bridge: classes, per-class method lists with IMP addresses
+  (relative and classic encodings), selectors and string pools registered
+  into a working runtime that exposes `objc_msgSend`, `objc_getClass`,
+  `sel_registerName` and dispatches real IMPs in the mapped image
 - Stub planning: imports from absent libraries, listed per library as the
   set a future runtime would satisfy with zero-return stubs
 
@@ -59,7 +60,9 @@ tacho env <app.app>           # CFBundleIdentifier, CFBundleExecutable, LSEnviro
 tacho list-missing [--root DIR] [--json] <program or .app>
 tacho map <macho>             # segment mapping dry run
 tacho map --child <macho>     # same, inside a forked child process
-tacho run <macho>             # map, rebase, jump to entry in a child
+tacho run <macho>             # map, apply fixups, jump to entry in a child
+tacho bridge <macho>          # register ObjC metadata as the runtime
+tacho bridge --call C s <m>   # dispatch one message in a child, print status
 tacho objc -v <macho>         # classes, methods, IMP addresses
 tacho objc --json <macho>     # the same data as a bridge table
 tacho sandbox <path> <cmd>    # restrict fs access to <path>, run <cmd>
@@ -85,11 +88,15 @@ tests/integration.rs   tests on synthetic fixtures
 
 ## Status and roadmap
 
-1. ObjC runtime bridging: register the extracted classes, selectors and
-   IMPs in a real bridge, backed by zero-return stubs for absent symbols
-2. Runtime glue in the child: binds and chained fixups applied in memory,
-   weak imports resolved, then real shim frameworks loading under the
-   mapped image
+1. Symbol universe: a resolver table fed by the reimplemented frameworks
+   (or zero-return stubs) so shim binds resolve outside the image
+2. Metaclass-aware dispatch and multiple registered images, so class
+   methods and cross-framework lookups behave like a real runtime
+3. Dependency-closure loading in the child: map an executable together
+   with its shim frameworks, then transfer control
+
+See NOTES.md for the reverse-engineering findings about reef and the
+shim binaries that drive this roadmap.
 3. A host bridge compatible with the `reef_appkit_host_interface` vtable so
    shim frameworks can render through Wayland and EGL
 4. Avahi, RealtimeKit and journald service integration
