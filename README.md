@@ -33,8 +33,9 @@ growing into a full loader.
   in with its requested protection and reports the layout
 - Sandbox: a Landlock ruleset builder using raw syscalls, applied to the
   current process before spawning a command (needs kernel 5.13+)
-- ObjC metadata: class names, selectors and string pools, with pointer
-  decoding for both plain and chained-fixups images
+- ObjC metadata: class names, per-class method lists with IMP addresses
+  (relative and classic encodings), selectors and string pools, with
+  pointer decoding for both plain and chained-fixups images
 - Stub planning: imports from absent libraries, listed per library as the
   set a future runtime would satisfy with zero-return stubs
 
@@ -58,6 +59,9 @@ tacho env <app.app>           # CFBundleIdentifier, CFBundleExecutable, LSEnviro
 tacho list-missing [--root DIR] [--json] <program or .app>
 tacho map <macho>             # segment mapping dry run
 tacho map --child <macho>     # same, inside a forked child process
+tacho run <macho>             # map, rebase, jump to entry in a child
+tacho objc -v <macho>         # classes, methods, IMP addresses
+tacho objc --json <macho>     # the same data as a bridge table
 tacho sandbox <path> <cmd>    # restrict fs access to <path>, run <cmd>
 tacho objc <macho>            # ObjC classes, selectors, metadata pools
 tacho stubs <macho>           # imports that would need zero-return stubs
@@ -81,9 +85,11 @@ tests/integration.rs   tests on synthetic fixtures
 
 ## Status and roadmap
 
-1. Entry transfer: jump into a mapped image inside the child process
-2. ObjC runtime bridging: use the extracted class and selector data to
-   build a runtime bridge, backed by zero-return stubs for absent symbols
+1. ObjC runtime bridging: register the extracted classes, selectors and
+   IMPs in a real bridge, backed by zero-return stubs for absent symbols
+2. Runtime glue in the child: binds and chained fixups applied in memory,
+   weak imports resolved, then real shim frameworks loading under the
+   mapped image
 3. A host bridge compatible with the `reef_appkit_host_interface` vtable so
    shim frameworks can render through Wayland and EGL
 4. Avahi, RealtimeKit and journald service integration
