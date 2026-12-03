@@ -110,3 +110,62 @@ pub fn shim_candidates(name: &str, shim_root: &Path) -> Vec<PathBuf> {
     }
     out
 }
+
+/// All Mach-O payloads in the bundle's Frameworks directory: loose dylibs
+/// plus every framework's binary. Framework top-level entries are usually
+/// symlinks into Versions/ (Current -> A), so the walk follows links and
+/// deduplicates by canonical path — a framework counts once, not once per
+/// alias. This is what feeds the dependency closure at launch; only
+/// picking loose `*.dylib` files leaves the closure empty (maps=0) and
+/// every bind resolves to a stub.
+pub fn bundle_libraries(bundle: &Path) -> Vec<PathBuf> {
+    let root = bundle.join("Contents/Frameworks");
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    collect_libraries(&root, &mut out, &mut seen);
+    out.sort();
+    out
+}
+
+fn collect_libraries(dir: &Path, out: &mut Vec<PathBuf>, seen: &mut std::collections::HashSet<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.filter_map(|e| e.ok()) {
+        let p = e.path();
+        // metadata follows symlinks: framework top-level links become
+        // either the versioned payload (a file) or its container (a dir)
+        let Ok(md) = std::fs::metadata(&p) else { continue };
+        if md.is_dir() {
+            collect_libraries(&p, out, seen);
+        } else if looks_like_macho(&p) {
+            let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if seen.insert(canon) {
+                out.push(p);
+            }
+        }
+    }
+}
+
+/// Cheap Mach-O detection by magic: 64/32-bit LE, their byte-swapped
+/// forms, and fat images. Avoids parsing every candidate fully.
+fn looks_like_macho(p: &Path) -> bool {
+    use std::io::Read;
+    let mut hdr = [0u8; 4];
+    let Ok(mut f) = std::fs::File::open(p) else { return false };
+    if f.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    let le = u32::from_le_bytes(hdr);
+    let be = u32::from_be_bytes(hdr);
+    const MH_MAGIC: u32 = 0xfeed_face;
+    const MH_CIGAM_64: u32 = 0xcffa_edfe;
+    const MH_CIGAM: u32 = 0xcefa_edfe;
+    const FAT_CIGAM: u32 = 0xbeba_feca;
+    le == crate::macho::MH_MAGIC_64
+        || le == MH_MAGIC
+        || le == MH_CIGAM_64
+        || le == MH_CIGAM
+        || be == crate::macho::FAT_MAGIC
+        || le == FAT_CIGAM
+}

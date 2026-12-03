@@ -1215,3 +1215,36 @@ fn installer_preserves_framework_symlinks() {
         );
     }
 }
+
+#[test]
+fn bundle_libraries_find_frameworks_through_symlinks() {
+    use tacho_lib::bundle;
+    use std::path::PathBuf;
+    let tmp = std::env::temp_dir().join(format!("tacho-libs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let app = tmp.join("Demo.app");
+    std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+    std::fs::write(app.join("Contents/Info.plist"), "<plist/>").unwrap();
+    // macOS framework layout: payload in Versions/A, aliases on top
+    let fw = app.join("Contents/Frameworks/Fw.framework");
+    std::fs::create_dir_all(fw.join("Versions/A/Resources")).unwrap();
+    std::fs::write(fw.join("Versions/A/Fw"),
+                   b"\xcf\xfa\xed\xfe(payload)").unwrap();
+    std::os::unix::fs::symlink("A", fw.join("Versions/Current")).unwrap();
+    std::os::unix::fs::symlink("Versions/Current/Fw", fw.join("Fw")).unwrap();
+    // a loose dylib next to the framework, and a non-Mach-O file to skip
+    std::fs::create_dir_all(app.join("Contents/Frameworks")).unwrap();
+    std::fs::write(app.join("Contents/Frameworks/Extra.dylib"),
+                   b"\xcf\xfa\xed\xfe(extra)").unwrap();
+    std::fs::write(app.join("Contents/Frameworks/notes.txt"), b"not macho").unwrap();
+    let libs = bundle::bundle_libraries(&app);
+    assert_eq!(libs.len(), 2, "framework payload + loose dylib, deduped: {libs:?}");
+    let canon: Vec<PathBuf> = libs.iter()
+        .map(|p| std::fs::canonicalize(p).unwrap())
+        .collect();
+    // the framework payload appears exactly once (Fw and Versions/A/Fw
+    // are the same file), regardless of which alias survived the sort
+    assert!(canon.contains(&fw.join("Versions/A/Fw").canonicalize().unwrap()));
+    assert!(canon.contains(&app.join("Contents/Frameworks/Extra.dylib")
+        .canonicalize().unwrap()));
+}
