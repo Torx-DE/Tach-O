@@ -234,15 +234,20 @@ fn bundle_env_reads_xml_plist() {
 }
 
 /// A synthetic dylib with real ObjC metadata sections: a method name pool,
-/// a selector reference array and one class whose class_ro_t name points
-/// into the data segment. File layout and vm layout coincide.
+/// a selector reference array and one class with a relative method list
+/// (two methods with IMP addresses), mirroring what modern clang emits.
+/// File layout and vm layout coincide.
 fn build_objc_dylib() -> Vec<u8> {
     const METHNAME_OFF: u64 = 344;
     const SELREFS_OFF: u64 = 356;
     const CLASSLIST_OFF: u64 = 364;
     const CLASS_OFF: u64 = 372;
     const RO_OFF: u64 = 412;
-    const NAME_OFF: u64 = 444;
+    const ML_OFF: u64 = 484;
+    const TYPES_OFF: u64 = 516;
+    const NAME_OFF: u64 = 520;
+    const IMP_ALLOC: u64 = 0x1000;
+    const IMP_INIT: u64 = 0x1010;
 
     let mut d = Vec::new();
     put_u32(0xfeed_facf, &mut d); // magic
@@ -260,7 +265,7 @@ fn build_objc_dylib() -> Vec<u8> {
     seg.extend_from_slice(b"__TEXT\0\0\0\0\0\0\0\0\0\0"); // segname, 16 bytes
     put_u32(0, &mut seg);
     put_u32(0, &mut seg); // vmaddr 0 (u64)
-    let vmsize = 452u64;
+    let vmsize = 528u64;
     seg.extend_from_slice(&vmsize.to_le_bytes());
     seg.extend_from_slice(&0u64.to_le_bytes()); // fileoff
     seg.extend_from_slice(&vmsize.to_le_bytes()); // filesize
@@ -297,22 +302,56 @@ fn build_objc_dylib() -> Vec<u8> {
     // class_t: isa, super, cache, vtable, data
     d.extend_from_slice(&[0u8; 32]);
     d.extend_from_slice(&RO_OFF.to_le_bytes());
-    // class_ro_t: flags, instanceStart, instanceSize, reserved, ivarLayout, name
+    // class_ro_t: flags, instanceStart, instanceSize, reserved, ivarLayout,
+    // name (+24), baseMethods (+32), baseProtocols..baseProperties (+40..72)
     d.extend_from_slice(&[0u8; 24]);
     d.extend_from_slice(&NAME_OFF.to_le_bytes());
+    d.extend_from_slice(&ML_OFF.to_le_bytes());
+    d.extend_from_slice(&[0u8; 32]);
+    // method_list_t: entsize|flags, count; relative methods flag = bit 31
+    d.extend_from_slice(&0x8000_0000u32.to_le_bytes());
+    d.extend_from_slice(&2u32.to_le_bytes());
+    // entries are 12 bytes: name i32 at +0, types i32 at +4, imp i32 at
+    // +8, each relative to its own vmaddr. Entry 1 at 492, entry 2 at 504.
+    d.extend_from_slice(&((METHNAME_OFF as i64 - 492) as i32).to_le_bytes());
+    d.extend_from_slice(&((TYPES_OFF as i64 - 496) as i32).to_le_bytes());
+    d.extend_from_slice(&((IMP_ALLOC as i64 - 500) as i32).to_le_bytes());
+    // entry 2 at 504 ("init" starts 6 bytes into the pool)
+    d.extend_from_slice(&((METHNAME_OFF as i64 + 6 - 504) as i32).to_le_bytes());
+    d.extend_from_slice(&((TYPES_OFF as i64 - 508) as i32).to_le_bytes());
+    d.extend_from_slice(&((IMP_INIT as i64 - 512) as i32).to_le_bytes());
+    d.extend_from_slice(b"@:\0\0"); // 516..520, method types
     d.extend_from_slice(b"MyClass\0");
-    assert_eq!(d.len(), 452);
+    assert_eq!(d.len(), 528);
     d
 }
 
 #[test]
-fn objc_extracts_classes_and_selectors() {
+fn objc_extracts_classes_methods_and_selectors() {
+    use tacho_lib::macho::objc::ObjcInfo;
     let data = build_objc_dylib();
     let img = tacho_lib::parse_slice_for_tests(&data, "mem");
-    let info = tacho_lib::macho::objc::extract(&img, &data);
-    assert_eq!(info.classes, vec!["MyClass"]);
+    let info: ObjcInfo = tacho_lib::macho::objc::extract(&img, &data);
+    assert_eq!(info.classes.len(), 1);
+    assert_eq!(info.classes[0].name, "MyClass");
+    let m: Vec<(String, u64)> = info.classes[0]
+        .methods
+        .iter()
+        .map(|m| (m.sel.clone(), m.imp))
+        .collect();
+    assert_eq!(
+        m,
+        vec![
+            ("alloc".to_string(), 0x1000),
+            ("init".to_string(), 0x1010),
+        ]
+    );
     assert_eq!(info.selectors, vec!["alloc"]);
     assert_eq!(info.method_names, vec!["alloc", "init"]);
+    // the bridge table carries the same data as JSON
+    let js = info.to_json();
+    assert!(js.contains("\"name\": \"MyClass\""));
+    assert!(js.contains("0x1000"));
 }
 
 #[test]
@@ -357,4 +396,138 @@ fn stub_plan_flags_absent_library() {
         .expect("dependency library shows up as a group");
     assert!(!other.resolved, "absent dependency is unresolved");
     assert_eq!(other.symbols, vec!["_Foo"]);
+}
+
+/// A synthetic MH_EXECUTE: __TEXT at 0x100000 with a Linux exit(42) at the
+/// LC_MAIN entry offset, __DATA at 0x200000 holding one self-referential
+/// pointer covered by a classic rebase stream. Mapping at the preferred
+/// base gives slide 0, so the guest runs exactly as linked.
+fn build_run_exec() -> Vec<u8> {
+    const ENTRY_OFF: u64 = 256;
+    const DATA_OFF: u64 = 512;
+
+    let mut d = Vec::new();
+    put_u32(0xfeed_facf, &mut d); // magic
+    put_u32(0x0100_0007, &mut d); // cputype x86_64
+    put_u32(3, &mut d); // cpusubtype
+    put_u32(2, &mut d); // MH_EXECUTE
+    put_u32(4, &mut d); // ncmds
+    put_u32(216, &mut d); // 72 + 72 + 48 + 24
+    put_u32(0, &mut d); // flags
+    put_u32(0, &mut d); // reserved
+
+    // __TEXT
+    let mut seg = Vec::new();
+    put_u32(0x19, &mut seg);
+    put_u32(72, &mut seg);
+    seg.extend_from_slice(b"__TEXT\0\0\0\0\0\0\0\0\0\0");
+    seg.extend_from_slice(&0x10_0000u64.to_le_bytes()); // vmaddr
+    seg.extend_from_slice(&512u64.to_le_bytes()); // vmsize
+    seg.extend_from_slice(&0u64.to_le_bytes()); // fileoff
+    seg.extend_from_slice(&512u64.to_le_bytes()); // filesize
+    put_u32(7, &mut seg); // maxprot
+    put_u32(5, &mut seg); // initprot r-x
+    put_u32(0, &mut seg); // nsects
+    put_u32(0, &mut seg); // flags
+    // __DATA
+    put_u32(0x19, &mut seg);
+    put_u32(72, &mut seg);
+    seg.extend_from_slice(b"__DATA\0\0\0\0\0\0\0\0\0\0");
+    seg.extend_from_slice(&0x20_0000u64.to_le_bytes()); // vmaddr
+    seg.extend_from_slice(&16u64.to_le_bytes()); // vmsize
+    seg.extend_from_slice(&DATA_OFF.to_le_bytes()); // fileoff
+    seg.extend_from_slice(&8u64.to_le_bytes()); // filesize
+    put_u32(7, &mut seg); // maxprot
+    put_u32(3, &mut seg); // initprot rw-
+    put_u32(0, &mut seg); // nsects
+    put_u32(0, &mut seg); // flags
+    d.extend_from_slice(&seg);
+
+    // LC_DYLD_INFO, rebase stream patched below
+    let mut di = Vec::new();
+    put_u32(0x20, &mut di); // LC_DYLD_INFO
+    put_u32(48, &mut di);
+    put_u32(0, &mut di); // rebase_off (patched)
+    put_u32(0, &mut di); // rebase_size (patched)
+    for _ in 0..8 {
+        put_u32(0, &mut di);
+    }
+    let di_pos = d.len();
+    d.extend_from_slice(&di);
+
+    // LC_MAIN
+    put_u32(0x8000_0028, &mut d);
+    put_u32(24, &mut d);
+    d.extend_from_slice(&ENTRY_OFF.to_le_bytes()); // entryoff
+    d.extend_from_slice(&0u64.to_le_bytes()); // stacksize
+
+    // guest code: exit(42)
+    while d.len() < ENTRY_OFF as usize {
+        d.push(0x90); // nop padding
+    }
+    d.extend_from_slice(&[0xbf, 0x2a, 0x00, 0x00, 0x00]); // mov edi, 42
+    d.extend_from_slice(&[0xb8, 0x3c, 0x00, 0x00, 0x00]); // mov eax, 60
+    d.extend_from_slice(&[0x0f, 0x05]); // syscall
+
+    // __DATA: one pointer covered by the rebase stream
+    while d.len() < DATA_OFF as usize {
+        d.push(0);
+    }
+    d.extend_from_slice(&0x20_0000u64.to_le_bytes()); // unslid self-pointer
+
+    // rebase stream: SET_TYPE_IMM pointer, SET_SEGMENT_AND_OFFSET seg 1
+    // off 0, DO_REBASE
+    let mut bs: Vec<u8> = vec![0x11]; // SET_TYPE_IMM, type 1 = pointer
+    bs.push(0x21); // SET_SEGMENT_AND_OFFSET_ULEB, segment 1
+    bs.push(0x00); // offset 0
+    bs.push(0x50); // DO_REBASE
+    let rb_off = d.len() as u32;
+    d.extend_from_slice(&bs);
+    d[di_pos + 8..di_pos + 12].copy_from_slice(&rb_off.to_le_bytes());
+    d[di_pos + 12..di_pos + 16].copy_from_slice(&(bs.len() as u32).to_le_bytes());
+    d
+}
+
+#[test]
+fn entry_transfer_guest_exits_42() {
+    use tacho_lib::macho::loader;
+    let data = build_run_exec();
+    let img = tacho_lib::parse_slice_for_tests(&data, "mem");
+    let code = loader::run_in_child(&img, &data).expect("guest must run");
+    assert_eq!(code, 42);
+}
+
+#[test]
+fn run_reports_missing_entry() {
+    use tacho_lib::macho::loader::MapError;
+    let bare = build_objc_dylib();
+    let img = tacho_lib::parse_slice_for_tests(&bare, "mem");
+    assert!(matches!(
+        tacho_lib::macho::loader::run_in_child(&img, &bare),
+        Err(MapError::NoEntry)
+    ));
+}
+
+#[test]
+fn rebases_follow_the_slide() {
+    use tacho_lib::macho::loader;
+    let data = build_run_exec();
+    let img = tacho_lib::parse_slice_for_tests(&data, "mem");
+
+    // preferred base claimed: slide 0, pointer unchanged
+    let m = loader::map_image_with(&img, &data, Some(0x100000)).unwrap();
+    assert_eq!(m.slide, 0);
+    assert_eq!(loader::apply_rebases(&img, &data, &m), 1);
+    let fixed = unsafe {
+        std::ptr::read_volatile((m.base as u64 + 0x100000) as *const u64)
+    };
+    assert_eq!(fixed, 0x200000);
+
+    // anonymous reservation: the stored pointer moves with the slide
+    let m = loader::map_image(&img, &data).unwrap();
+    loader::apply_rebases(&img, &data, &m);
+    let slid = unsafe {
+        std::ptr::read_volatile((m.base as u64 + 0x100000) as *const u64)
+    };
+    assert_eq!(slid, 0x200000 + m.slide);
 }
