@@ -10,14 +10,14 @@ that machinery piece by piece in Rust, with no external crates.
 ## Background
 
 Cutefish OS ships a component called reef that runs macOS apps on Linux.
-Reverse engineering showed that reef is not an emulator. It is a userland
-reimplementation of dyld that loads Mach-O binaries inside one Linux process,
+Reef is not an emulator. 
+It is a userland reimplementation of dyld that loads Mach-O binaries inside one Linux process,
 together with about 40 MB of reimplemented Apple frameworks compiled as
 Mach-O shims, backed by two ELF host libraries for graphics and system
 services. Tach-O implements the analysis core of that machinery and is
 growing into a full loader.
 
-## What works today
+## What works rightnow
 
 - Mach-O parsing: fat archives, headers, load commands, segments, sections,
   dylibs, rpaths, ObjC section inventory
@@ -61,13 +61,6 @@ tacho map --child <macho>     # same, inside a forked child process
 tacho sandbox <path> <cmd>    # restrict fs access to <path>, run <cmd>
 tacho objc <macho>            # ObjC classes, selectors, metadata pools
 tacho stubs <macho>           # imports that would need zero-return stubs
-```
-
-Example, reproducing reef's dependency closure for one of its frameworks:
-
-```sh
-tacho list-missing --root /usr/lib/cutefish-reef \
-    /usr/lib/cutefish-reef/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox
 ```
 
 ## Repository layout
