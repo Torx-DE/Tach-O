@@ -2,17 +2,31 @@
 //!
 //! reef links against a real Objective-C runtime, so the shim frameworks
 //! carry real ObjC metadata sections. This module reads the parts that can
-//! be decoded statically: class names via `__objc_classlist`, selector
-//! strings via `__objc_selrefs`, and the `__objc_methname` /
-//! `__objc_methtype` string pools. Pointer decoding handles both plain
-//! binaries and the dyld chained fixups encoding (low 36 bits are the
-//! target, top bit set means a bind we cannot resolve in-file).
+//! be decoded statically: class names via `__objc_classlist`, per-class
+//! method lists (both the modern relative encoding and the classic
+//! pointer-based one), selector strings via `__objc_selrefs`, and the
+//! `__objc_methname` / `__objc_methtype` string pools. Pointer decoding
+//! handles both plain binaries and the dyld chained fixups encoding (low
+//! 36 bits are the target, top bit set means a bind we cannot resolve
+//! in-file).
 
 use crate::macho::Image;
 
+#[derive(Clone, Debug)]
+pub struct MethodEntry {
+    pub sel: String,
+    pub imp: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClassInfo {
+    pub name: String,
+    pub methods: Vec<MethodEntry>,
+}
+
 #[derive(Debug, Default)]
 pub struct ObjcInfo {
-    pub classes: Vec<String>,
+    pub classes: Vec<ClassInfo>,
     pub selectors: Vec<String>,
     pub method_names: Vec<String>,
     pub methtype_count: usize,
@@ -70,6 +84,18 @@ fn read_u64(data: &[u8], off: u64) -> Option<u64> {
     Some(u64::from_le_bytes(data[off..off + 8].try_into().ok()?))
 }
 
+fn read_u32(data: &[u8], off: u64) -> Option<u32> {
+    let off = off as usize;
+    if off + 4 > data.len() {
+        return None;
+    }
+    Some(u32::from_le_bytes(data[off..off + 4].try_into().ok()?))
+}
+
+fn read_i32(data: &[u8], off: u64) -> Option<i32> {
+    read_u32(data, off).map(|v| v as i32)
+}
+
 fn section_span<'a>(img: &Image, name: &str) -> Option<(u64, u64)> {
     for seg in &img.segments {
         for sec in &seg.sections {
@@ -94,12 +120,63 @@ fn field_cstr(img: &Image, data: &[u8], addr: u64) -> Option<String> {
     read_cstr(data, off)
 }
 
+/// Parse a method_list_t at vmaddr `addr`. The header is two u32s: the
+/// first carries entsize, with bit 31 set for relative methods, the second
+/// is the count. Relative entries are three i32s (12 bytes), each an
+/// offset from its own vmaddr; classic entries are three 64-bit pointers
+/// (24 bytes).
+fn parse_method_list(img: &Image, data: &[u8], addr: u64) -> Vec<MethodEntry> {
+    let mut out = Vec::new();
+    let Some(list_off) = vm_to_off(img, addr) else {
+        return out;
+    };
+    let Some(h0) = read_u32(data, list_off) else {
+        return out;
+    };
+    let Some(count) = read_u32(data, list_off + 4) else {
+        return out;
+    };
+    let relative = h0 & 0x8000_0000 != 0;
+    let stride = if relative { 12 } else { 24 };
+    for i in 0..count {
+        let entry_vm = addr + 8 + i as u64 * stride;
+        let Some(entry_off) = vm_to_off(img, entry_vm) else {
+            continue;
+        };
+        if relative {
+            let name_rel = read_i32(data, entry_off).unwrap_or(0) as i64;
+            let imp_rel = read_i32(data, entry_off + 8).unwrap_or(0) as i64;
+            let name_vm = (entry_vm as i64 + name_rel) as u64;
+            let imp_vm = (entry_vm as i64 + 8 + imp_rel) as u64;
+            let sel = match vm_to_off(img, name_vm) {
+                Some(o) => read_cstr(data, o).unwrap_or_default(),
+                None => String::new(),
+            };
+            out.push(MethodEntry { sel, imp: imp_vm });
+        } else {
+            let sel = match read_u64(data, entry_off)
+                .and_then(|raw| decode_ptr(raw))
+                .and_then(|vm| vm_to_off(img, vm))
+            {
+                Some(o) => read_cstr(data, o).unwrap_or_default(),
+                None => String::new(),
+            };
+            let imp = read_u64(data, entry_off + 16)
+                .and_then(|raw| decode_ptr(raw))
+                .unwrap_or(0);
+            out.push(MethodEntry { sel, imp });
+        }
+    }
+    out
+}
+
 /// Extract everything decodable from an image's ObjC sections.
 pub fn extract(img: &Image, data: &[u8]) -> ObjcInfo {
     let mut info = ObjcInfo::default();
 
     // __objc_classlist: array of pointers to class_t. class_t.layout is at
-    // +32; class_ro_t carries the name pointer at +24.
+    // +32; class_ro_t carries the name pointer at +24 and baseMethods at
+    // +32.
     if let Some((addr, size)) = section_span(img, "__objc_classlist") {
         info.has_classlist = true;
         if let Some(off) = vm_to_off(img, addr) {
@@ -107,9 +184,15 @@ pub fn extract(img: &Image, data: &[u8]) -> ObjcInfo {
                 if let Some(cls_off) = field_off(img, data, off + i * 8) {
                     let data_ptr = cls_off + 32;
                     if let Some(ro_off) = field_off(img, data, data_ptr) {
-                        if let Some(name) = field_cstr(img, data, ro_off + 24) {
-                            info.classes.push(name);
-                        }
+                        let name = field_cstr(img, data, ro_off + 24)
+                            .unwrap_or_else(|| "<unnamed>".into());
+                        let methods = match read_u64(data, ro_off + 32)
+                            .and_then(|raw| decode_ptr(raw))
+                        {
+                            Some(ml) => parse_method_list(img, data, ml),
+                            None => Vec::new(),
+                        };
+                        info.classes.push(ClassInfo { name, methods });
                     }
                 }
             }
@@ -135,7 +218,6 @@ pub fn extract(img: &Image, data: &[u8]) -> ObjcInfo {
         info.methtype_count = pool_strings(img, data, addr, size).len();
     }
 
-    info.classes.dedup();
     info.selectors.dedup();
     info
 }
@@ -160,21 +242,59 @@ fn pool_strings(img: &Image, data: &[u8], addr: u64, size: u64) -> Vec<String> {
 }
 
 impl ObjcInfo {
-    pub fn report(&self) -> String {
+    pub fn report(&self, verbose: bool) -> String {
         let mut s = String::new();
         s.push_str(&format!("classes: {}\n", self.classes.len()));
         for c in &self.classes {
-            s.push_str(&format!("  {c}\n"));
+            s.push_str(&format!("  {} ({} methods)\n", c.name, c.methods.len()));
+            if verbose {
+                for m in &c.methods {
+                    s.push_str(&format!("    {} -> imp 0x{:x}\n", m.sel, m.imp));
+                }
+            }
         }
         s.push_str(&format!("selectors: {}\n", self.selectors.len()));
-        for sel in &self.selectors {
-            s.push_str(&format!("  {sel}\n"));
+        if verbose {
+            for sel in &self.selectors {
+                s.push_str(&format!("  {sel}\n"));
+            }
         }
         s.push_str(&format!(
             "method name pool: {}\nmethod type pool: {}\n",
             self.method_names.len(),
             self.methtype_count
         ));
+        s
+    }
+
+    /// Bridge table: classes with their method lists, JSON. This is the
+    /// input a runtime bridge would consume to register selectors and
+    /// hook IMPs.
+    pub fn to_json(&self) -> String {
+        use std::fmt::Write as _;
+        let mut s = String::new();
+        writeln!(s, "{{").ok();
+        writeln!(s, " \"classes\": [").ok();
+        for (i, c) in self.classes.iter().enumerate() {
+            let comma = if i + 1 < self.classes.len() { "," } else { "" };
+            writeln!(s, "  {{\"name\": {:?}, \"methods\": [", c.name).ok();
+            for (j, m) in c.methods.iter().enumerate() {
+                let mc = if j + 1 < c.methods.len() { "," } else { "" };
+                writeln!(
+                    s, "    {{\"sel\": {:?}, \"imp\": \"0x{:x}\"}}{}",
+                    m.sel, m.imp, mc
+                )
+                .ok();
+            }
+            writeln!(s, "  ]}}{}", comma).ok();
+        }
+        writeln!(s, " ],").ok();
+        write!(s, " \"selectors\": [").ok();
+        for (i, sel) in self.selectors.iter().enumerate() {
+            let comma = if i + 1 < self.selectors.len() { ", " } else { "" };
+            write!(s, "{:?}{}", sel, comma).ok();
+        }
+        writeln!(s, "]\n}}").ok();
         s
     }
 }
