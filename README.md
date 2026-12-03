@@ -17,7 +17,7 @@ Mach-O shims, backed by two ELF host libraries for graphics and system
 services. Tach-O implements the analysis core of that machinery and is
 growing into a full loader.
 
-## What works rightnow
+## What works right now
 
 - Mach-O parsing: fat archives, headers, load commands, segments, sections,
   dylibs, rpaths, ObjC section inventory
