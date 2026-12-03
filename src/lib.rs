@@ -3,6 +3,7 @@
 //! `src/main.rs` for the `tacho` CLI.
 
 pub mod bundle;
+pub mod installer;
 pub mod macho;
 pub mod plist;
 pub mod sandbox;
