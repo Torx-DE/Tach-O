@@ -1071,3 +1071,87 @@ fn dump_closure_fixtures_tmp() {
     std::fs::write("/tmp/dep.bin", build_dep_dylib()).unwrap();
 }
 
+
+// ---------- installer / desktop integration ----------
+
+fn make_fake_app(dir: &std::path::Path) -> std::path::PathBuf {
+    let app = dir.join("Demo.app");
+    std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+    std::fs::write(
+        app.join("Contents/Info.plist"),
+        r#"<?xml version="1.0"?>
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>Demo</string>
+<key>CFBundleExecutable</key><string>demo-bin</string>
+<key>CFBundleIdentifier</key><string>org.example.demo</string>
+</dict></plist>
+"#,
+    )
+    .unwrap();
+    std::fs::write(app.join("Contents/MacOS/demo-bin"), b"fake").unwrap();
+    app
+}
+
+#[test]
+fn installer_installs_bundle_and_writes_launcher() {
+    use tacho_lib::installer;
+    let tmp = std::env::temp_dir().join(format!("tacho-inst-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let apps = tmp.join("Tach-O/Applications");
+    let desktops = tmp.join("share/applications");
+    let src = make_fake_app(&tmp);
+    let out = installer::install(&src, &apps, &desktops, "tacho").expect("install ok");
+    assert_eq!(out.name, "Demo");
+    assert_eq!(out.app_dir, apps.join("Demo.app"));
+    assert!(apps.join("Demo.app/Contents/MacOS/demo-bin").exists());
+    assert_eq!(out.exec_path, apps.join("Demo.app/Contents/MacOS/demo-bin"));
+    let dt = std::fs::read_to_string(out.desktop_path.clone()).unwrap();
+    assert!(out.desktop_path.ends_with("share/applications/tach-o-Demo.desktop"));
+    assert!(dt.contains("[Desktop Entry]"));
+    assert!(dt.contains("Name=Demo"));
+    assert!(dt.contains("Exec=tacho launch \""));
+    assert!(dt.contains("demo-bin\""));
+    // reinstall replaces the old copy instead of failing
+    let out2 = installer::install(&src, &apps, &desktops, "tacho").expect("reinstall ok");
+    assert_eq!(out2.app_dir, apps.join("Demo.app"));
+}
+
+#[test]
+fn installer_reports_failure_with_log() {
+    use tacho_lib::installer;
+    let tmp = std::env::temp_dir().join(format!("tacho-inst2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let bad = tmp.join("not-a-dmg.txt");
+    std::fs::write(&bad, b"garbage").unwrap();
+    let f = installer::install(
+        &bad,
+        &tmp.join("apps"),
+        &tmp.join("desktops"),
+        "tacho",
+    )
+    .expect_err("non-dmg input must fail");
+    assert!(f.log.iter().any(|l| l.contains("error:")));
+    assert!(f.log.iter().any(|l| l.contains("not a .dmg")));
+}
+
+#[test]
+fn installer_gui_mime_entry_registers_dmg_handler() {
+    use tacho_lib::installer;
+    let tmp = std::env::temp_dir().join(format!("tacho-inst3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let p = installer::integrate_gui(&tmp, "tach-o-gui").expect("integrate ok");
+    assert!(p.ends_with("tach-o-gui.desktop"));
+    let dt = std::fs::read_to_string(&p).unwrap();
+    assert!(dt.contains("MimeType=application/x-apple-diskimage"));
+    assert!(dt.contains("Exec=tach-o-gui"));
+}
+
+#[test]
+fn installer_quotes_paths_for_desktop_exec() {
+    use tacho_lib::installer;
+    let q = installer::exec_quote(std::path::Path::new("/home/u/My Apps/Demo.app"));
+    assert_eq!(q, "\"/home/u/My Apps/Demo.app\"");
+    let q2 = installer::exec_quote(std::path::Path::new("/tmp/a\"b"));
+    assert_eq!(q2, "\"/tmp/a\\\"b\"");
+}
