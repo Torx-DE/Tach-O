@@ -23,6 +23,9 @@ pub struct ClassInfo {
     pub name: String,
     /// vmaddr of the class_t structure
     pub vmaddr: u64,
+    /// vmaddr of this class's metaclass (the isa field), 0 when the isa
+    /// pointer is unresolved or external
+    pub meta_vmaddr: u64,
     pub methods: Vec<MethodEntry>,
 }
 
@@ -198,6 +201,13 @@ pub fn extract(img: &Image, data: &[u8]) -> ObjcInfo {
         if let Some(off) = vm_to_off(img, addr) {
             for i in 0..(size / 8) {
                 if let Some(cls_off) = field_off(img, data, off + i * 8) {
+                    // class_t: isa at +0, super at +8, cache +16, vtable
+                    // +24, data/ro at +32. The isa targets this class's
+                    // metaclass, which lives in the same classlist.
+                    let meta_vmaddr = read_u64(data, cls_off)
+                        .and_then(|raw| decode_ptr(raw))
+                        .filter(|vm| vm_to_off(img, *vm).is_some())
+                        .unwrap_or(0);
                     let data_ptr = cls_off + 32;
                     if let Some(ro_off) = field_off(img, data, data_ptr) {
                         let name = field_cstr(img, data, ro_off + 24)
@@ -210,7 +220,7 @@ pub fn extract(img: &Image, data: &[u8]) -> ObjcInfo {
                         };
                         let vmaddr =
                             off_to_vm(img, cls_off).unwrap_or(0);
-                        info.classes.push(ClassInfo { name, vmaddr, methods });
+                        info.classes.push(ClassInfo { name, vmaddr, meta_vmaddr, methods });
                     }
                 }
             }
