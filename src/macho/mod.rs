@@ -6,7 +6,7 @@
 
 pub mod bind;
 pub mod exports;
-
+pub mod loader;
 
 use std::fmt;
 

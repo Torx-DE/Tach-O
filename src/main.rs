@@ -11,9 +11,9 @@
 //!   map <macho>                      segment mapping dry run
 //!   sandbox <path> <cmd>             landlock fs restriction, then run
 
-use tacho_lib::{bundle, macho, scan};
+use tacho_lib::{bundle, macho, sandbox, scan};
 
-use macho::{bind, FatFile, MachError, CPU_X86_64};
+use macho::{bind, loader, FatFile, MachError, CPU_X86_64};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -49,6 +49,8 @@ fn main() {
         "exports" => cmd_exports(&args[1..]),
         "env" => cmd_env(&args[1..]),
         "list-missing" => cmd_list_missing(&args[1..]),
+        "map" => cmd_map(&args[1..]),
+        "sandbox" => cmd_sandbox(&args[1..]),
         "--help" | "-h" | "help" => print_usage(),
         _ => die(&format!("unknown command {}", args[0])),
     }
@@ -66,6 +68,41 @@ fn print_usage() {
            map <macho>            segment mapping dry run\n\
            sandbox <path> <cmd>   restrict fs access to <path>, then run <cmd>"
     );
+}
+
+fn cmd_map(args: &[String]) {
+    if args.is_empty() {
+        die("map: need a file");
+    }
+    let (data, img) = load_any(Path::new(&args[0]));
+    match loader::report(&img, &data) {
+        Ok(s) => outln!("{s}"),
+        Err(e) => die(&format!("map: {e}")),
+    }
+}
+
+fn cmd_sandbox(args: &[String]) {
+    if args.is_empty() {
+        die("sandbox: need a path and a command");
+    }
+    let root = args[0].clone();
+    let cmd = &args[1..];
+    if cmd.is_empty() {
+        die("sandbox: need a command to run");
+    }
+    let ver = sandbox::abi_version();
+    if ver <= 0 {
+        die(&format!("sandbox: landlock not available on this kernel (needs 5.13+)"));
+    }
+    outln!("landlock abi {ver}, restricting to {root}");
+    if let Err(e) = sandbox::restrict_readonly(&[root]) {
+        die(&format!("sandbox: {e}"));
+    }
+    let status = std::process::Command::new(&cmd[0]).args(&cmd[1..]).status();
+    match status {
+        Ok(st) => std::process::exit(st.code().unwrap_or(1)),
+        Err(e) => die(&format!("sandbox: exec {}: {e}", cmd[0])),
+    }
 }
 
 fn load_any(path: &Path) -> (Vec<u8>, macho::Image) {
