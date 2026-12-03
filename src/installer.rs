@@ -67,8 +67,9 @@ fn extract_dmg(
     })?;
     log.push(format!("extracting {} with {tool}", dmg.display()));
     let out = Command::new(tool)
-        .args(["x", "-y", "-o"])
-        .arg(dest)
+        .arg("x")
+        .arg("-y")
+        .arg(format!("-o{}", dest.display()))
         .arg(dmg)
         .output()
         .map_err(|e| format!("{tool}: {e}"))?;
