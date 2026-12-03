@@ -31,6 +31,9 @@ enum Phase {
 
 struct App {
     file: Option<PathBuf>,
+    /// path given on the command line (double-click passes %f), to be
+    /// installed as soon as the window exists
+    pending: Option<PathBuf>,
     phase: Arc<Mutex<Phase>>,
     log_buf: String,
     copy_hint: Option<&'static str>,
@@ -60,6 +63,7 @@ impl Default for App {
     fn default() -> Self {
         App {
             file: None,
+            pending: None,
             phase: Arc::new(Mutex::new(Phase::Idle)),
             log_buf: String::new(),
             copy_hint: None,
@@ -69,6 +73,12 @@ impl Default for App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // a path passed on the command line installs immediately
+        if let Some(p) = self.pending.take() {
+            self.file = Some(p.clone());
+            self.start_install(ctx, p);
+        }
+
         // drag & drop: a .dmg dropped anywhere in the window is picked up
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -357,16 +367,22 @@ fn configure_style(ctx: &egui::Context) {
     vs.selection.bg_fill = ACCENT;
     vs.selection.stroke = egui::Stroke::new(1.0_f32, TEXT);
     ctx.set_visuals(vs);
-    let mut fonts = egui::FontDefinitions::default();
-    fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .insert(0, "DejaVuSans".to_owned());
-    ctx.set_fonts(fonts);
+}
+
+#[test]
+fn style_setup_does_not_panic() {
+    // configure_style must work before any window exists
+    let ctx = egui::Context::default();
+    configure_style(&ctx);
 }
 
 fn main() -> Result<(), eframe::Error> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.iter().any(|a| a == "--help" || a == "-h") {
+        println!("Usage: tach-o-gui [<path.dmg>]\n\nInstalls a .dmg or .app bundle to                  ~/Tach-O/Applications and writes a launcher.\nWithout an argument the                  file can be dropped onto the window or chosen in the dialog.");
+        return Ok(());
+    }
+    let pending = argv.first().map(PathBuf::from);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Tach-O")
@@ -379,7 +395,10 @@ fn main() -> Result<(), eframe::Error> {
         options,
         Box::new(|cc| {
             configure_style(&cc.egui_ctx);
-            Ok(Box::new(App::default()))
+            Ok(Box::new(App {
+                pending,
+                ..Default::default()
+            }))
         }),
     )
 }
