@@ -6,7 +6,7 @@
 //! arithmetic a real loader needs, and surfaces bad vmaddr/fileoff values
 //! before any of the harder machinery is attempted.
 
-use crate::macho::{bind, Image};
+use crate::macho::{bind, exports, Image};
 use std::fmt;
 
 extern "C" {
@@ -335,6 +335,260 @@ pub fn apply_rebases(img: &Image, data: &[u8], m: &MappedImage) -> usize {
     n
 }
 
+/// Apply classic bind fixups and everything around them to a mapped image.
+/// Self-referencing binds resolve against the image's own exports and move
+/// with the slide; external ordinals go to the resolver, which for now is
+/// the host symbol universe (reef answers these the same way, from its
+/// reimplemented frameworks and ELF side). Unresolved strong imports are
+/// written as 0 and reported.
+pub type Resolver<'a> = &'a dyn Fn(&str, &str) -> Option<u64>;
+
+/// Counts from applying bind fixups.
+#[derive(Debug, Default)]
+pub struct BindCounts {
+    pub resolved: usize,
+    pub weak_unresolved: usize,
+    pub missing: Vec<String>,
+}
+
+impl Image {
+    /// name -> vmaddr for every symbol this image defines: trie exports
+    /// plus external symtab entries. This is what self-referencing binds
+    /// resolve against.
+    pub fn self_exports(&self, data: &[u8]) -> std::collections::BTreeMap<String, u64> {
+        let mut out = std::collections::BTreeMap::new();
+        if let Some(span) = &self.exports_trie {
+            // shim tries come in two encodings (reef's length-prefixed
+            // variant and the standard dyld one); parse_exports detects it
+            for e in exports::parse_exports(data, *span) {
+                out.entry(e.name).or_insert(e.addr);
+            }
+        }
+        if let Some(symtab) = &self.symtab {
+            for e in exports::parse_symtab_exports(data, *symtab) {
+                out.entry(e.name).or_insert(e.addr);
+            }
+        }
+        out
+    }
+}
+
+fn resolve_one(
+    img: &Image,
+    self_exports: &std::collections::BTreeMap<String, u64>,
+    resolve: Resolver<'_>,
+    import: &bind::Import,
+) -> Option<u64> {
+    match import.lib_ordinal {
+        bind::BIND_SPECIAL_SELF => self_exports.get(&import.name).copied(),
+        bind::BIND_SPECIAL_WEAK_LOOKUP | bind::BIND_SPECIAL_FLAT_LOOKUP => None,
+        o => {
+            let lib = bind::ordinal_name(o, img, &[]);
+            resolve(&lib, &import.name)
+        }
+    }
+}
+
+fn bind_location(
+    img: &Image,
+    m: &MappedImage,
+    lo: u64,
+    seg_idx: usize,
+    seg_off: u64,
+) -> Option<*mut u64> {
+    let seg = img.segments.get(seg_idx)?;
+    if seg.vmsize == 0 || seg_off + 8 > seg.vmsize {
+        return None;
+    }
+    let vm = seg.vmaddr + seg_off;
+    if vm < lo {
+        return None;
+    }
+    Some((m.base as u64 + vm - lo) as *mut u64)
+}
+
+/// Apply classic bind fixups (bind, weak_bind and lazy_bind streams) to a
+/// mapped image.
+pub fn apply_binds(
+    img: &Image,
+    data: &[u8],
+    m: &MappedImage,
+    resolve: Resolver<'_>,
+) -> BindCounts {
+    let mut counts = BindCounts::default();
+    let Some(info) = &img.dyld_info else {
+        return counts;
+    };
+    let loadable: Vec<_> = img
+        .segments
+        .iter()
+        .filter(|s| s.vmsize > 0 && s.filesize > 0)
+        .collect();
+    if loadable.is_empty() {
+        return counts;
+    }
+    let lo = loadable.iter().map(|s| s.vmaddr).min().unwrap();
+    let self_exports = img.self_exports(data);
+    let mut seen_missing = std::collections::BTreeSet::new();
+    for (span, weak_stream, lazy_stream) in [
+        (&info.bind, false, false),
+        (&info.weak_bind, true, false),
+        (&info.lazy_bind, false, true),
+    ] {
+        if span.size == 0 {
+            continue;
+        }
+        for entry in
+            bind::parse_bind_entries(img, data, *span, weak_stream, lazy_stream)
+        {
+            let Some(p) = bind_location(img, m, lo, entry.seg_idx, entry.seg_off)
+            else {
+                continue;
+            };
+            let value = match resolve_one(img, &self_exports, resolve, &entry.import) {
+                Some(mut v) => {
+                    // self-references are vmaddrs and move with the slide;
+                    // resolved host symbols are absolute already
+                    if entry.import.lib_ordinal == bind::BIND_SPECIAL_SELF {
+                        v += m.slide;
+                    }
+                    counts.resolved += 1;
+                    v.wrapping_add(entry.import.addend as u64)
+                }
+                None => {
+                    if entry.import.weak {
+                        counts.weak_unresolved += 1;
+                    } else {
+                        let lib = bind::ordinal_name(entry.import.lib_ordinal, img, &[]);
+                        seen_missing.insert(format!("{}!{}", lib, entry.import.name));
+                    }
+                    0
+                }
+            };
+            unsafe {
+                *p = value;
+            }
+        }
+    }
+    counts.missing = seen_missing.into_iter().collect();
+    counts
+}
+
+/// Apply dyld chained fixups (64-bit pointer formats) to a mapped image:
+/// rebase entries get the slide added, bind entries go through the same
+/// resolution as classic binds. This is the Swift-shim path; the classic
+/// dyld_info applier covers the rest. Note: the cutefish shims that carry
+/// chained fixups use a nonstandard import-name pool (suffix-shared), so
+/// names may come out garbled there until that quirk is reverse-engineered
+/// properly; the encoding below follows the dyld specification.
+pub fn apply_chained_fixups(
+    img: &Image,
+    data: &[u8],
+    m: &MappedImage,
+    resolve: Resolver<'_>,
+) -> BindCounts {
+    let mut counts = BindCounts::default();
+    let Some(span) = &img.chained_fixups else {
+        return counts;
+    };
+    let Some(cf) = bind::parse_chained_fixups(img, data, *span) else {
+        return counts;
+    };
+    let loadable: Vec<_> = img
+        .segments
+        .iter()
+        .filter(|s| s.vmsize > 0 && s.filesize > 0)
+        .collect();
+    if loadable.is_empty() {
+        return counts;
+    }
+    let lo = loadable.iter().map(|s| s.vmaddr).min().unwrap();
+    let hi = loadable
+        .iter()
+        .map(|s| s.vmaddr + s.vmsize)
+        .max()
+        .unwrap_or(0);
+    let self_exports = img.self_exports(data);
+    let mut seen_missing = std::collections::BTreeSet::new();
+    for seg in &cf.segments {
+        // only the two 64-bit encodings are applied
+        if seg.pointer_format != 1 && seg.pointer_format != 2 {
+            continue;
+        }
+        for (page, &start) in seg.page_starts.iter().enumerate() {
+            if start == 0xFFFF {
+                continue; // no fixups on this page
+            }
+            if start & 0x8000 != 0 {
+                continue; // multi-start overflow table: rare, not applied yet
+            }
+            let mut loc = seg.segment_offset
+                + page as u64 * seg.page_size as u64
+                + start as u64;
+            loop {
+                if loc < lo || loc + 8 > hi {
+                    break;
+                }
+                let p = (m.base as u64 + loc - lo) as *mut u64;
+                let raw = unsafe { *p };
+                let next = raw & 0xFFF;
+                let is_bind = (raw >> 12) & 1 == 1;
+                if is_bind {
+                    let ordinal = ((raw >> 13) & 0xFF_FFFF) as usize;
+                    let addend = (((raw >> 37) & 0xFF) as u8) as i8 as i64;
+                    let idx = ordinal.min(cf.imports.len().saturating_sub(1));
+                    let import = bind::Import {
+                        lib_ordinal: ordinal as i64,
+                        name: cf.imports.get(idx).map(|i| i.name.clone()).unwrap_or_default(),
+                        weak: cf.imports.get(idx).map(|i| i.weak).unwrap_or(false),
+                        lazy: false,
+                        addend,
+                    };
+                    let value = match resolve_one(img, &self_exports, resolve, &import) {
+                        Some(v) => {
+                            counts.resolved += 1;
+                            v.wrapping_add(import.addend as u64)
+                        }
+                        None => {
+                            if import.weak {
+                                counts.weak_unresolved += 1;
+                            } else {
+                                let lib = bind::ordinal_name(import.lib_ordinal, img, &[]);
+                                seen_missing.insert(format!("{}!{}", lib, import.name));
+                            }
+                            0
+                        }
+                    };
+                    unsafe {
+                        *p = value;
+                    }
+                } else {
+                    // rebase: PTR_64 carries a full vmaddr built from the
+                    // 36-bit target (bits 21..56) plus high8 (bits 13..20);
+                    // PTR_64_OFFSET stores an image-relative offset instead
+                    let bits = (raw >> 21) & 0xF_FFFF_FFFF;
+                    let high8 = (raw >> 13) & 0xFF;
+                    let value = if seg.pointer_format == 2 {
+                        lo + bits + m.slide
+                    } else {
+                        (high8 << 56) + bits + m.slide
+                    };
+                    unsafe {
+                        *p = value;
+                    }
+                    counts.resolved += 1;
+                }
+                if next == 0 {
+                    break;
+                }
+                loc += next;
+            }
+        }
+    }
+    counts.missing = seen_missing.into_iter().collect();
+    counts
+}
+
 /// Translate the entry point: LC_MAIN stores a file offset; the executable
 /// vmaddr is wherever the segment holding that offset starts.
 pub fn entry_vmaddr(img: &Image) -> Option<u64> {
@@ -382,12 +636,83 @@ pub fn run_in_child(img: &Image, data: &[u8]) -> Result<i32, MapError> {
             Ok(m) => m,
             Err(_) => unsafe { _exit(126) },
         };
+        // runtime glue: rebases, then binds (self-exports only for now;
+        // the child has no other images loaded yet), then chained fixups
         apply_rebases(img, data, &m);
+        let noop: Resolver<'_> = &|_lib, _name| None;
+        apply_binds(img, data, &m, noop);
+        apply_chained_fixups(img, data, &m, noop);
         let Some(e) = entry_vmaddr(img) else {
             unsafe { _exit(127) };
         };
         let f: unsafe extern "C" fn() -> ! = unsafe { std::mem::transmute(e + m.slide) };
         unsafe { f() };
+    }
+    let mut status = 0i32;
+    unsafe { waitpid(pid, &mut status, 0) };
+    if status & 0x7f == 0 {
+        Ok((status >> 8) & 0xff)
+    } else {
+        Err(MapError::ChildSignaled(status & 0x7f))
+    }
+}
+
+/// Bridge dispatch inside a child: map at the preferred base, apply all
+/// fixups, register the ObjC runtime, then send one message. The child's
+/// exit status is the IMP's return value (truncated to 8 bits), which
+/// makes dispatch observable from the CLI without trusting the child's
+/// memory any further.
+pub fn bridge_call_in_child(
+    img: &Image,
+    data: &[u8],
+    cls: &str,
+    sel: &str,
+) -> Result<i32, MapError> {
+    let pid = unsafe { fork() };
+    if pid < 0 {
+        return Err(MapError::PipeFailed(
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+        ));
+    }
+    if pid == 0 {
+        let lo = img
+            .segments
+            .iter()
+            .filter(|s| s.vmsize > 0 && s.filesize > 0)
+            .map(|s| s.vmaddr)
+            .min();
+        let mapped = match lo {
+            Some(lo) => map_image_with(img, data, Some(lo)),
+            None => Err(MapError::NoSegments),
+        };
+        let Ok(m) = mapped else {
+            unsafe { _exit(126) };
+        };
+        apply_rebases(img, data, &m);
+        let noop: Resolver<'_> = &|_lib, _name| None;
+        apply_binds(img, data, &m, noop);
+        apply_chained_fixups(img, data, &m, noop);
+        let rt = crate::macho::bridge::build(img, data, &m);
+        crate::macho::bridge::register(rt);
+        // class-as-object: the class_t address plays the object role, so
+        // its isa slot must hold the class address for dispatch to find it
+        let Some(cls_addr) = crate::macho::bridge::registered()
+            .and_then(|rt| {
+                rt.classes
+                    .iter()
+                    .find(|(_, c)| c.name == cls)
+                    .map(|(a, _)| *a)
+            })
+        else {
+            unsafe { _exit(128) };
+        };
+        let sel_ptr = crate::macho::bridge::tacho_sel_registerName(
+            format!("{sel}\0").as_ptr(),
+        );
+        let code = unsafe {
+            crate::macho::bridge::tacho_objc_msgSend(cls_addr, sel_ptr, 0, 0)
+        };
+        unsafe { _exit((code & 0xff) as i32) };
     }
     let mut status = 0i32;
     unsafe { waitpid(pid, &mut status, 0) };
