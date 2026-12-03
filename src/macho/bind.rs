@@ -84,7 +84,7 @@ pub fn parse_rebases(image: &Image, data: &[u8], span: Span) -> Vec<Rebase> {
                 seg_off += read_uleb(buf, &mut p);
             }
             4 => {
-                let _entry = read_uleb(buf, &mut p);
+                // SET_ADDRESS_ULEB: absolute segment offset
                 seg_off = read_uleb(buf, &mut p);
             }
             5 => {
@@ -129,13 +129,27 @@ fn push_rebase(image: &Image, seg_idx: usize, seg_off: u64, kind: u8, out: &mut 
 }
 
 /// Walk the classic bind stream. `which` selects bind / weak_bind / lazy_bind.
-pub fn parse_binds(
+/// One bind fixup with its target location: segment index and offset
+/// within that segment's vmaddr. Locations are what a loader needs; the
+/// name-only `Import` view is a projection of this.
+#[derive(Clone, Debug)]
+pub struct BindEntry {
+    pub seg_idx: usize,
+    pub seg_off: u64,
+    pub import: Import,
+}
+
+/// Walk a classic bind stream (bind / weak_bind / lazy_bind) with dyld's
+/// opcode semantics, recording where every fixup lands. Each DO_BIND
+/// writes one pointer at the current segment offset, then advances it by
+/// the variant's step.
+pub fn parse_bind_entries(
     _image: &Image,
     data: &[u8],
     span: Span,
     weak: bool,
     lazy: bool,
-) -> Vec<Import> {
+) -> Vec<BindEntry> {
     let mut out = Vec::new();
     let off = span.off as usize;
     let end = (span.off + span.size).min(data.len() as u64) as usize;
@@ -145,9 +159,26 @@ pub fn parse_binds(
     let buf = &data[off..end];
     let mut p = 0usize;
     let mut ordinal: i64 = 0;
-    let mut sym: String = String::new();
+    let mut sym = String::new();
     let mut sym_flags_weak = false;
     let mut addend: i64 = 0;
+    let mut seg_idx: usize = 0;
+    let mut seg_off: u64 = 0;
+    macro_rules! do_bind {
+        () => {{
+            out.push(BindEntry {
+                seg_idx,
+                seg_off,
+                import: Import {
+                    lib_ordinal: ordinal,
+                    name: sym.clone(),
+                    weak: weak || sym_flags_weak,
+                    lazy,
+                    addend,
+                },
+            });
+        }};
+    }
     loop {
         if p >= buf.len() {
             break;
@@ -159,21 +190,17 @@ pub fn parse_binds(
         match opcode {
             0 => {
                 if lazy {
-                    // lazy bind streams are sequences of entries separated by
-                    // DONE; keep walking
+                    // lazy bind streams are sequences of entries separated
+                    // by DONE; keep walking
                     continue;
                 }
                 break; // BIND_OPCODE_DONE
             }
-            1 => ordinal = imm as i64,                        // SET_DYLIB_ORDINAL_IMM
-            2 => ordinal = read_uleb(buf, &mut p) as i64,     // SET_DYLIB_ORDINAL_ULEB
+            1 => ordinal = imm as i64,                       // SET_DYLIB_ORDINAL_IMM
+            2 => ordinal = read_uleb(buf, &mut p) as i64,    // SET_DYLIB_ORDINAL_ULEB
             3 => {
                 // SET_DYLIB_SPECIAL_IMM: negative immediate
-                ordinal = if imm != 0 {
-                    -(imm as i64)
-                } else {
-                    0
-                };
+                ordinal = if imm != 0 { -(imm as i64) } else { 0 };
             }
             4 => {
                 // SET_SYMBOL_TRAILING_FLAGS_IMM: NUL-terminated name follows
@@ -186,94 +213,82 @@ pub fn parse_binds(
                 p += 1;
                 sym = String::from_utf8_lossy(&s).into_owned();
             }
-            5 => {
-                let _t = imm; // SET_TYPE_IMM
-            }
-            6 => addend = read_sleb(buf, &mut p), // SET_ADDEND_SLEB
+            5 => {}                                     // SET_TYPE_IMM: pointer
+            6 => addend = read_sleb(buf, &mut p),       // SET_ADDEND_SLEB
             7 => {
-                // SET_SEGMENT_AND_OFFSET_ULEB: segment selection is
-                // irrelevant for name-only analysis, but the offset must be
-                // consumed to keep the stream aligned
-                let _seg = imm;
-                let _off = read_uleb(buf, &mut p);
+                // SET_SEGMENT_AND_OFFSET_ULEB
+                seg_idx = imm as usize;
+                seg_off = read_uleb(buf, &mut p);
             }
             8 => {
-                // DO_BIND_ADD_ADDRESS_SLEB: consumes a single sleb
-                let _adv = read_sleb(buf, &mut p);
+                // DO_BIND: one entry, advance by pointer size
+                do_bind!();
+                seg_off += 8;
             }
             9 => {
-                out.push(Import {
-                    lib_ordinal: ordinal,
-                    name: sym.clone(),
-                    weak: weak || sym_flags_weak,
-                    lazy,
-                    addend,
-                });
+                // DO_BIND_ADD_ADDRESS_ULEB
+                do_bind!();
+                seg_off += read_uleb(buf, &mut p);
             }
             10 => {
-                let a = read_sleb(buf, &mut p);
-                out.push(Import {
-                    lib_ordinal: ordinal,
-                    name: sym.clone(),
-                    weak: weak || sym_flags_weak,
-                    lazy,
-                    addend: a,
-                });
+                // DO_BIND_ADD_ADDRESS_IMM_SCALED
+                do_bind!();
+                seg_off += imm as u64 * 8;
             }
             11 => {
-                let _adv = read_uleb(buf, &mut p);
-            }
-            12 => {
-                for _ in 0..imm {
-                    out.push(Import {
-                        lib_ordinal: ordinal,
-                        name: sym.clone(),
-                        weak: weak || sym_flags_weak,
-                        lazy,
-                        addend,
-                    });
-                }
-            }
-            13 => {
+                // DO_BIND_ULEB_TIMES_SKIPPING_ULEB
                 let count = read_uleb(buf, &mut p);
-                let _skip = read_uleb(buf, &mut p);
+                let skip = read_uleb(buf, &mut p);
                 for _ in 0..count {
-                    out.push(Import {
-                        lib_ordinal: ordinal,
-                        name: sym.clone(),
-                        weak: weak || sym_flags_weak,
-                        lazy,
-                        addend,
-                    });
+                    do_bind!();
+                    seg_off += 8 + skip;
                 }
             }
-            14 => {
-                let count = read_uleb(buf, &mut p);
-                let _step = read_uleb(buf, &mut p);
-                for _ in 0..count {
-                    out.push(Import {
-                        lib_ordinal: ordinal,
-                        name: sym.clone(),
-                        weak: weak || sym_flags_weak,
-                        lazy,
-                        addend,
-                    });
-                }
-            }
-            _ => break,
+            _ => break, // THREADED_* and anything else: classic streams stop
         }
     }
     out
 }
 
-/// dyld_chained_fixups: imports table + per-page start offsets.
+/// Name-only view of a bind stream, used by the import analysis commands.
+pub fn parse_binds(
+    image: &Image,
+    data: &[u8],
+    span: Span,
+    weak: bool,
+    lazy: bool,
+) -> Vec<Import> {
+    parse_bind_entries(image, data, span, weak, lazy)
+        .into_iter()
+        .map(|e| e.import)
+        .collect()
+}
+
+/// dyld_chained_fixups: imports table + per-segment chain start tables.
+#[derive(Clone, Debug)]
+pub struct ChainedSegment {
+    pub pointer_format: u16,
+    /// vmaddr of the segment's first page (chain locations are relative
+    /// to this).
+    pub segment_offset: u64,
+    pub page_size: u16,
+    /// One entry per page: u16 offset of the first fixup in the page,
+    /// 0xFFFF when the page has none.
+    pub page_starts: Vec<u16>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ChainedFixups {
     pub imports: Vec<Import>,
     pub pointer_format: u32,
-    pub starts: Vec<u64>, // per-segment page start offsets
+    /// Kept for compatibility with earlier analysis output: the page-start
+    /// values of the first segment that has any.
+    pub starts: Vec<u64>,
+    pub segments: Vec<ChainedSegment>,
 }
 
+/// Parse LC_DYLD_CHAINED_FIXUPS: header, imports (three standard dyld
+/// encodings) and the per-segment page-start tables.
 pub fn parse_chained_fixups(_image: &Image, data: &[u8], span: Span) -> Option<ChainedFixups> {
     let base = span.off as usize;
     if base + 28 > data.len() {
@@ -291,8 +306,6 @@ pub fn parse_chained_fixups(_image: &Image, data: &[u8], span: Span) -> Option<C
         return None; // reef: "unsupported chained fixups version"
     }
 
-    // imports
-    let ibase = base + imports_offset as usize;
     let sym_base = base + symbols_offset as usize;
     let name_at = |off: u32| -> String {
         let o = sym_base + off as usize;
@@ -302,112 +315,111 @@ pub fn parse_chained_fixups(_image: &Image, data: &[u8], span: Span) -> Option<C
         String::from_utf8_lossy(data[o..].split(|&c| c == 0).next().unwrap_or(&[]))
             .into_owned()
     };
-    let stride = match imports_format {
-        0 => 8usize,  // dyld_chained_import
-        1 => 12usize, // dyld_chained_import_add (i32 addend)
-        2 => 16usize, // dyld_chained_import_add64
-        _ => return None,
-    };
     let mut imports = Vec::new();
     for i in 0..imports_count as usize {
-        let e = ibase + i * stride;
+        // records: format 0 = dyld_chained_import (4 bytes), 1 =
+        // dyld_chained_import_addend (8), 2 = dyld_chained_import_addend64 (16)
+        let (stride, addend_stride) = match imports_format {
+            0 => (4usize, 0usize),
+            1 => (8usize, 4usize),
+            2 => (16usize, 8usize),
+            _ => return None,
+        };
+        let e = base + imports_offset as usize + i * stride;
         if e + stride > data.len() {
             break;
         }
-        let g16 = |i: usize| u16::from_le_bytes(data[i..i + 2].try_into().unwrap());
-        match imports_format {
-            0 => {
-                let lib = g16(e) as u16 as i64; // ordinals stored as i16 two's complement
-                let lib = if lib >= 0x8000 { lib - 0x1_0000 } else { lib };
-                let weak = data[e + 2] & 1 != 0;
-                let name_off = u32::from_le_bytes(data[e + 4..e + 8].try_into().unwrap());
-                imports.push(Import {
-                    lib_ordinal: lib,
-                    name: name_at(name_off),
-                    weak,
-                    lazy: false,
-                    addend: 0,
-                });
-            }
-            1 => {
-                let lib = g16(e) as u16 as i64;
-                let lib = if lib >= 0x8000 { lib - 0x1_0000 } else { lib };
-                let weak = data[e + 2] & 1 != 0;
-                let name_off = u32::from_le_bytes(data[e + 4..e + 8].try_into().unwrap());
-                let addend = u32::from_le_bytes(data[e + 8..e + 12].try_into().unwrap()) as i32 as i64;
-                imports.push(Import {
-                    lib_ordinal: lib,
-                    name: name_at(name_off),
-                    weak,
-                    lazy: false,
-                    addend,
-                });
-            }
-            _ => {
-                let lib = g16(e) as u16 as i64;
-                let lib = if lib >= 0x8000 { lib - 0x1_0000 } else { lib };
-                let weak = data[e + 2] & 1 != 0;
-                let name_off = u32::from_le_bytes(data[e + 4..e + 8].try_into().unwrap());
-                let addend =
-                    i64::from_le_bytes(data[e + 8..e + 16].try_into().unwrap());
-                imports.push(Import {
-                    lib_ordinal: lib,
-                    name: name_at(name_off),
-                    weak,
-                    lazy: false,
-                    addend,
-                });
-            }
-        }
+        let w = u32::from_le_bytes(data[e..e + 4].try_into().unwrap());
+        let (ordinal, weak, lazy, name_off) = if imports_format == 2 {
+            (w & 0xFFFF, w >> 16 & 1, w >> 17 & 1, w >> 18)
+        } else {
+            (w & 0xFF, w >> 8 & 1, w >> 9 & 1, w >> 10)
+        };
+        let ordinal = ordinal as i16 as i64; // special ordinals are negative
+        let addend = if addend_stride == 0 {
+            0
+        } else if addend_stride == 4 {
+            i32::from_le_bytes(data[e + 4..e + 8].try_into().unwrap()) as i64
+        } else {
+            i64::from_le_bytes(data[e + 8..e + 16].try_into().unwrap())
+        };
+        imports.push(Import {
+            lib_ordinal: ordinal,
+            name: name_at(name_off),
+            weak: weak != 0,
+            lazy: lazy != 0,
+            addend,
+        });
     }
 
     // starts list: dyld_chained_starts_in_image { seg_count u32,
-    // seg_info_offset[seg_count] u32 } then per-segment
-    // dyld_chained_starts_in_segment { size u32, page_size u16,
-    // pointer_format u16, segment_start_addr u64, segment_max_end u64,
-    // page_count u32, page_start[] u32 }
-    let mut starts = Vec::new();
+    // seg_info_offset[] u32 } then per segment dyld_chained_starts_in_segment
+    // { size u32, page_size u16, pointer_format u16, segment_offset u64,
+    // max_valid_pointer u32, pages_count u32, page_starts[] u16 }
+    let mut segments = Vec::new();
+    let mut first_starts: Vec<u64> = Vec::new();
     let mut pointer_format: u32 = 0;
     let sbase = base + starts_offset as usize;
     if sbase + 4 <= data.len() {
         let seg_count =
             u32::from_le_bytes(data[sbase..sbase + 4].try_into().unwrap());
-        let mut p = sbase + 4;
-        for _ in 0..seg_count {
+        for i in 0..seg_count as usize {
+            let po = sbase + 4 + i * 4;
+            if po + 4 > data.len() {
+                break;
+            }
             let seg_off =
-                u32::from_le_bytes(data[p..p + 4].try_into().unwrap()) as usize;
-            p += 4;
-            if seg_off == 0 || sbase + seg_off + 24 > data.len() {
-                continue;
+                u32::from_le_bytes(data[po..po + 4].try_into().unwrap()) as usize;
+            if seg_off == 0 {
+                continue; // segment has no fixup chains
             }
             let q = sbase + seg_off;
-            let _size = u32::from_le_bytes(data[q..q + 4].try_into().unwrap());
-            let pf = u16::from_le_bytes(data[q + 6..q + 8].try_into().unwrap());
-            if pointer_format == 0 {
-                pointer_format = pf as u32;
+            if q + 24 > data.len() {
+                continue;
             }
-            let page_count =
+            let page_size =
+                u16::from_le_bytes(data[q + 4..q + 6].try_into().unwrap());
+            let pf =
+                u16::from_le_bytes(data[q + 6..q + 8].try_into().unwrap());
+            let segment_offset =
+                u64::from_le_bytes(data[q + 8..q + 16].try_into().unwrap());
+            let pages_count =
                 u32::from_le_bytes(data[q + 20..q + 24].try_into().unwrap());
+            let mut page_starts = Vec::new();
             let mut qp = q + 24;
-            for _ in 0..page_count {
-                if qp + 4 > data.len() {
+            for _ in 0..pages_count {
+                if qp + 2 > data.len() {
                     break; // malformed/truncated page-start table
                 }
                 let ps =
-                    u32::from_le_bytes(data[qp..qp + 4].try_into().unwrap());
-                qp += 4;
-                if ps == 0xFFFF_FFFF {
-                    continue; // page has no fixups
-                }
-                starts.push(ps as u64);
+                    u16::from_le_bytes(data[qp..qp + 2].try_into().unwrap());
+                qp += 2;
+                page_starts.push(ps);
             }
+            if pointer_format == 0 {
+                pointer_format = pf as u32;
+            }
+            if first_starts.is_empty() {
+                first_starts = page_starts
+                    .iter()
+                    .filter(|&&s| s != 0xFFFF)
+                    .map(|&s| s as u64)
+                    .collect();
+            }
+            segments.push(ChainedSegment {
+                pointer_format: pf,
+                segment_offset,
+                page_size,
+                page_starts,
+            });
         }
     }
 
     Some(ChainedFixups {
         imports,
         pointer_format,
-        starts,
+        starts: first_starts,
+        segments,
     })
 }
 
