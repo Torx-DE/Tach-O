@@ -1,0 +1,21 @@
+[package]
+name = "tach-o"
+version = "0.1.0"
+edition = "2021"
+description = "Open reimplementation of the Cutefish reef core: Mach-O loader tooling for running Mac apps on Linux"
+license = "MIT"
+repository = "https://github.com/Torx-DE/Tach-O"
+keywords = ["mach-o", "macos", "compatibility", "loader", "dyld"]
+categories = ["development-tools", "parser-implementations"]
+
+[lib]
+name = "tacho_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tacho"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2
+strip = true

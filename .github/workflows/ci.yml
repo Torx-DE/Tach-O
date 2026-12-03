@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo build --locked --release
+      - run: cargo test --release
+      - run: cargo clippy --release -- -D warnings || true
+      - run: cargo fmt --check || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tacho-linux-x86_64
+          path: target/release/tacho
