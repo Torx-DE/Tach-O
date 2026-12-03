@@ -88,12 +88,18 @@ tests/integration.rs   tests on synthetic fixtures
 
 ## Status and roadmap
 
-1. Symbol universe: a resolver table fed by the reimplemented frameworks
-   (or zero-return stubs) so shim binds resolve outside the image
-2. Metaclass-aware dispatch and multiple registered images, so class
-   methods and cross-framework lookups behave like a real runtime
-3. Dependency-closure loading in the child: map an executable together
-   with its shim frameworks, then transfer control
+The loader milestones are in place: fixups (classic + chained), a
+metaclass-aware ObjC runtime bridge, a symbol universe with W^X-safe
+zero-return stubs, and dependency-closure loading with cross-image bind
+resolution (an executable calls into a mapped dylib and the return value
+becomes its exit status). Remaining:
+
+1. Load real shim frameworks under the closure: CoreFoundation and
+   friends depend on libc++abi, system malloc and other symbols whose
+   hosts must come from the reef ELF side
+2. Chained-fixup import pool quirk in the Swift shims (suffix-shared
+   names) so SwiftUI-class shims get correct binds
+3. Metaclass chains beyond direct isa targets (root-class back edges)
 
 See NOTES.md for the reverse-engineering findings about reef and the
 shim binaries that drive this roadmap.

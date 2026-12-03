@@ -44,6 +44,22 @@ in the reef tree, not guessed from documentation.
   class method lists resolve empty because the ro-data name/method
   pointers are chained binds we cannot follow in-file yet).
 
+## Milestones landed since the first dissection
+
+- Bind interpreter rewritten to dyld's real opcode semantics (the first
+  cut mis-parsed DO_BIND streams); fixup locations are tracked, not just
+  names
+- Chained fixups: correct import record formats (4/8/16 bytes) and u16
+  page-start tables; PTR_64 and PTR_64_OFFSET applied in the mapped image
+- Loader model matches dyld: mappings stay writable while fixups are
+  applied, then `seal_protections` restores each segment's initprot
+- Symbol universe: closure exports first, then the bridge's objc entry
+  points, then interned zero-return stubs on an RW-filled, RX-sealed
+  page (W^X-safe)
+- End to end: an executable and its dylib load as one closure, the
+  executable's bind resolves to the dylib's export, the entry calls into
+  it, and the return value is the guest's exit status
+
 ## What this means for parity
 
 reef's runtime glue is, in loader terms: map segments, apply rebase and
