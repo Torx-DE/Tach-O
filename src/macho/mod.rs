@@ -9,6 +9,7 @@ pub mod bridge;
 pub mod exports;
 pub mod loader;
 pub mod objc;
+pub mod symbols;
 
 use std::fmt;
 

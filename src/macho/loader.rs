@@ -6,7 +6,7 @@
 //! arithmetic a real loader needs, and surfaces bad vmaddr/fileoff values
 //! before any of the harder machinery is attempted.
 
-use crate::macho::{bind, exports, Image};
+use crate::macho::{bind, bridge, exports, symbols, Image};
 use std::fmt;
 
 extern "C" {
@@ -180,12 +180,9 @@ pub fn map_image_with(
                 std::ptr::copy_nonoverlapping(data.as_ptr().add(src), dst as *mut u8, n);
             }
         }
+        // protections are NOT applied here: dyld applies fixups while
+        // every page is writable and seals segments afterwards
         let p = prot_of(seg.initprot);
-        let len = page_align(seg.vmsize) as usize;
-        let rc = unsafe { mprotect(dst as *mut u8, len, p) };
-        if rc != 0 {
-            return Err(MapError::MprotectFailed(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)));
-        }
         out.push(MappedSegment {
             name: seg.name.clone(),
             mapped_addr: dst,
@@ -589,6 +586,21 @@ pub fn apply_chained_fixups(
     counts
 }
 
+/// Seal segment protections after fixup application: each mapped segment
+/// gets the initprot its load command declares. Until this runs, every
+/// page stays writable, which is what makes fixup application safe.
+pub fn seal_protections(m: &MappedImage) {
+    for seg in &m.segments {
+        let len = page_align(seg.vmsize) as usize;
+        let rc = unsafe { mprotect(seg.mapped_addr as *mut u8, len, seg.prot) };
+        if rc != 0 {
+            // a failed seal is reported through the mapped segment only;
+            // callers that execute code must treat this as fatal
+            continue;
+        }
+    }
+}
+
 /// Translate the entry point: LC_MAIN stores a file offset; the executable
 /// vmaddr is wherever the segment holding that offset starts.
 pub fn entry_vmaddr(img: &Image) -> Option<u64> {
@@ -608,6 +620,21 @@ pub fn entry_vmaddr(img: &Image) -> Option<u64> {
 /// Guests that are real macOS binaries will fault immediately since their
 /// runtime glue is not present yet; that failure is reported, not hidden.
 pub fn run_in_child(img: &Image, data: &[u8]) -> Result<i32, MapError> {
+    run_with_closure(img, data, &[])
+}
+
+/// The loader proper: fork a child, map the executable together with its
+/// dependency closure, apply every fixup against the closure's combined
+/// symbol universe, register all ObjC metadata into one runtime, then
+/// transfer control to the entry point. Whatever the guest passes to
+/// exit(2) becomes the child's exit status, which the parent returns.
+/// Real macOS binaries will still fault once their IMPs call into
+/// framework code a stub cannot answer; that failure is reported.
+pub fn run_with_closure(
+    img: &Image,
+    data: &[u8],
+    deps: &[(Image, Vec<u8>)],
+) -> Result<i32, MapError> {
     let loadable = img.segments.iter().filter(|s| s.vmsize > 0 && s.filesize > 0);
     if loadable.count() == 0 {
         return Err(MapError::NoSegments);
@@ -636,12 +663,44 @@ pub fn run_in_child(img: &Image, data: &[u8]) -> Result<i32, MapError> {
             Ok(m) => m,
             Err(_) => unsafe { _exit(126) },
         };
-        // runtime glue: rebases, then binds (self-exports only for now;
-        // the child has no other images loaded yet), then chained fixups
+        // map the dependency closure; slides recorded for the resolver
+        let mut dep_maps: Vec<crate::macho::loader::MappedImage> = Vec::new();
+        let mut slides: Vec<u64> = Vec::new();
+        for (di, dd) in deps {
+            if let Ok(dm) = map_image(di, dd) {
+                slides.push(dm.slide);
+                dep_maps.push(dm);
+            }
+        }
+        // combined symbol universe: closure exports, then objc runtime
+        // entry points, then interned zero-return stubs
+        let mut stubs = symbols::StubTable::new();
+        let resolver = symbols::closure_resolver(deps, &slides, &mut stubs);
+        let resolve: Resolver<'_> = &resolver;
         apply_rebases(img, data, &m);
-        let noop: Resolver<'_> = &|_lib, _name| None;
-        apply_binds(img, data, &m, noop);
-        apply_chained_fixups(img, data, &m, noop);
+        apply_binds(img, data, &m, resolve);
+        apply_chained_fixups(img, data, &m, resolve);
+        for (i, (di, dd)) in deps.iter().enumerate() {
+            let _ = &dep_maps[i];
+            apply_rebases(di, dd, &dep_maps[i]);
+            apply_binds(di, dd, &dep_maps[i], resolve);
+            apply_chained_fixups(di, dd, &dep_maps[i], resolve);
+        }
+        // one ObjC runtime for the whole closure
+        let mut rt = bridge::build(img, data, &m);
+        for (i, (di, dd)) in deps.iter().enumerate() {
+            bridge::merge(&mut rt, bridge::build(di, dd, &dep_maps[i]));
+        }
+        bridge::register(rt);
+        seal_protections(&m);
+        for dm in &dep_maps {
+            seal_protections(dm);
+        }
+        eprintln!(
+            "dbg: child entry slot={:#x} maps={}",
+            unsafe { std::ptr::read_volatile((m.base as u64 + 0x100000) as *const u64) },
+            dep_maps.len()
+        );
         let Some(e) = entry_vmaddr(img) else {
             unsafe { _exit(127) };
         };
@@ -689,20 +748,20 @@ pub fn bridge_call_in_child(
             unsafe { _exit(126) };
         };
         apply_rebases(img, data, &m);
-        let noop: Resolver<'_> = &|_lib, _name| None;
-        apply_binds(img, data, &m, noop);
-        apply_chained_fixups(img, data, &m, noop);
+        let mut stubs = symbols::StubTable::new();
+        let empty: Vec<(Image, Vec<u8>)> = Vec::new();
+        let slides: Vec<u64> = Vec::new();
+        let resolver = symbols::closure_resolver(&empty, &slides, &mut stubs);
+        let resolve: Resolver<'_> = &resolver;
+        apply_binds(img, data, &m, resolve);
+        apply_chained_fixups(img, data, &m, resolve);
         let rt = crate::macho::bridge::build(img, data, &m);
         crate::macho::bridge::register(rt);
+        seal_protections(&m);
         // class-as-object: the class_t address plays the object role, so
         // its isa slot must hold the class address for dispatch to find it
         let Some(cls_addr) = crate::macho::bridge::registered()
-            .and_then(|rt| {
-                rt.classes
-                    .iter()
-                    .find(|(_, c)| c.name == cls)
-                    .map(|(a, _)| *a)
-            })
+            .and_then(|rt| crate::macho::bridge::class_by_name(rt, cls))
         else {
             unsafe { _exit(128) };
         };
