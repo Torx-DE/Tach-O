@@ -6,7 +6,7 @@
 //! arithmetic a real loader needs, and surfaces bad vmaddr/fileoff values
 //! before any of the harder machinery is attempted.
 
-use crate::macho::Image;
+use crate::macho::{bind, Image};
 use std::fmt;
 
 extern "C" {
@@ -32,6 +32,7 @@ const PROT_WRITE: i32 = 2;
 const PROT_EXEC: i32 = 4;
 const MAP_PRIVATE: i32 = 0x02;
 const MAP_ANONYMOUS: i32 = 0x20;
+const MAP_FIXED: i32 = 0x10;
 const MAP_FAILED: isize = -1;
 
 #[derive(Debug)]
@@ -41,6 +42,8 @@ pub enum MapError {
     NoSegments,
     ChildFailed(i32),
     PipeFailed(i32),
+    NoEntry,
+    ChildSignaled(i32),
 }
 
 impl fmt::Display for MapError {
@@ -55,6 +58,10 @@ impl fmt::Display for MapError {
                 write!(f, "child mapper exited with status {code}")
             }
             MapError::PipeFailed(e) => write!(f, "pipe failed (errno {e})"),
+            MapError::NoEntry => write!(f, "image has no entry point"),
+            MapError::ChildSignaled(sig) => {
+                write!(f, "guest killed by signal {sig}")
+            }
         }
     }
 }
@@ -105,6 +112,18 @@ fn page_align(n: u64) -> u64 {
 /// Only file-backed bytes are copied; zero-fill (bss) stays as the fresh
 /// anonymous pages, same as a real loader would arrange.
 pub fn map_image(img: &Image, data: &[u8]) -> Result<MappedImage, MapError> {
+    map_image_with(img, data, None)
+}
+
+/// Like map_image, but first tries to claim the image's preferred base
+/// address with MAP_FIXED so the slide is zero. A failed claim falls back
+/// to an anonymous reservation with a real slide, which is exactly what a
+/// loader must handle for a slid image.
+pub fn map_image_with(
+    img: &Image,
+    data: &[u8],
+    preferred: Option<u64>,
+) -> Result<MappedImage, MapError> {
     let loadable: Vec<_> = img
         .segments
         .iter()
@@ -121,9 +140,32 @@ pub fn map_image(img: &Image, data: &[u8]) -> Result<MappedImage, MapError> {
         .unwrap();
     let total = (page_align(hi - lo) as usize) + 0x1000;
     let flags = MAP_PRIVATE | MAP_ANONYMOUS;
-    let base = unsafe {
-        mmap(std::ptr::null_mut(), total, PROT_READ | PROT_WRITE, flags, -1, 0)
+    let mut base = match preferred {
+        // below the usual mmap minimum nothing fixed can be claimed
+        Some(p) if p >= 0x1000 => {
+            let b = unsafe {
+                mmap(
+                    p as *mut u8,
+                    total,
+                    PROT_READ | PROT_WRITE,
+                    flags | MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            if b as isize == MAP_FAILED {
+                std::ptr::null_mut()
+            } else {
+                b
+            }
+        }
+        _ => std::ptr::null_mut(),
     };
+    if base.is_null() {
+        base = unsafe {
+            mmap(std::ptr::null_mut(), total, PROT_READ | PROT_WRITE, flags, -1, 0)
+        };
+    }
     if base as isize == MAP_FAILED {
         return Err(MapError::MmapFailed(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)));
     }
@@ -258,5 +300,100 @@ pub fn map_in_child(img: &Image, data: &[u8]) -> Result<String, MapError> {
         Err(MapError::ChildFailed(status))
     } else {
         Ok(text)
+    }
+}
+
+/// Apply classic rebase fixups to a mapped image: every pointer-type
+/// rebase location gets its stored vmaddr adjusted by the slide. Returns
+/// the number of locations fixed up. Chained-fixup images are handled by
+/// dyld on macOS and by our chained parser elsewhere; this covers the
+/// classic dyld_info rebase stream.
+pub fn apply_rebases(img: &Image, data: &[u8], m: &MappedImage) -> usize {
+    let Some(info) = &img.dyld_info else {
+        return 0;
+    };
+    let loadable: Vec<_> = img
+        .segments
+        .iter()
+        .filter(|s| s.vmsize > 0 && s.filesize > 0)
+        .collect();
+    if loadable.is_empty() {
+        return 0;
+    }
+    let lo = loadable.iter().map(|s| s.vmaddr).min().unwrap();
+    let mut n = 0usize;
+    for rb in bind::parse_rebases(img, data, info.rebase) {
+        if rb.kind != bind::REBASE_TYPE_POINTER {
+            continue;
+        }
+        let p = (m.base as u64 + rb.vmaddr - lo) as *mut u64;
+        unsafe {
+            *p += m.slide;
+        }
+        n += 1;
+    }
+    n
+}
+
+/// Translate the entry point: LC_MAIN stores a file offset; the executable
+/// vmaddr is wherever the segment holding that offset starts.
+pub fn entry_vmaddr(img: &Image) -> Option<u64> {
+    let off = img.entry_off?;
+    for seg in &img.segments {
+        if off >= seg.fileoff && off < seg.fileoff + seg.filesize {
+            return Some(seg.vmaddr + (off - seg.fileoff));
+        }
+    }
+    None
+}
+
+/// The loader proper, one step at a time: fork a child, claim the image's
+/// preferred base (falling back to a slid reservation), apply rebases and
+/// transfer control to the entry point. Whatever the guest passes to
+/// exit(2) becomes the child's exit status, which the parent returns.
+/// Guests that are real macOS binaries will fault immediately since their
+/// runtime glue is not present yet; that failure is reported, not hidden.
+pub fn run_in_child(img: &Image, data: &[u8]) -> Result<i32, MapError> {
+    let loadable = img.segments.iter().filter(|s| s.vmsize > 0 && s.filesize > 0);
+    if loadable.count() == 0 {
+        return Err(MapError::NoSegments);
+    }
+    if entry_vmaddr(img).is_none() {
+        return Err(MapError::NoEntry);
+    }
+    let pid = unsafe { fork() };
+    if pid < 0 {
+        return Err(MapError::PipeFailed(
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+        ));
+    }
+    if pid == 0 {
+        let lo = img
+            .segments
+            .iter()
+            .filter(|s| s.vmsize > 0 && s.filesize > 0)
+            .map(|s| s.vmaddr)
+            .min();
+        let mapped = match lo {
+            Some(lo) => map_image_with(img, data, Some(lo)),
+            None => Err(MapError::NoSegments),
+        };
+        let m = match mapped {
+            Ok(m) => m,
+            Err(_) => unsafe { _exit(126) },
+        };
+        apply_rebases(img, data, &m);
+        let Some(e) = entry_vmaddr(img) else {
+            unsafe { _exit(127) };
+        };
+        let f: unsafe extern "C" fn() -> ! = unsafe { std::mem::transmute(e + m.slide) };
+        unsafe { f() };
+    }
+    let mut status = 0i32;
+    unsafe { waitpid(pid, &mut status, 0) };
+    if status & 0x7f == 0 {
+        Ok((status >> 8) & 0xff)
+    } else {
+        Err(MapError::ChildSignaled(status & 0x7f))
     }
 }
