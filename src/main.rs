@@ -75,21 +75,22 @@ fn print_usage() {
            env <app.app>\n\
            list-missing [--root DIR] [--json] <program or .app>\n\
            map [--child] <macho>       segment mapping dry run, optionally forked\n\
-           run [--lib <dylib>]... <macho>
-                                       map the executable plus its dependency
-                                       closure, apply fixups, jump to entry
-           bridge [--call Class sel] <macho>
-                                       register ObjC metadata as the runtime;
+           run [--lib <dylib>]... <macho or .app>\n\
+                                       map the executable plus its dependency\n\
+                                       closure, apply fixups, jump to entry\n\
+           bridge [--call Class sel] <macho>\n\
+                                       register ObjC metadata as the runtime;\n\
                                        --call dispatches a message in a child\n\
            sandbox <path> <cmd>        restrict fs access to <path>, then run <cmd>\n\
            objc [-v|--json] <macho>    classes, methods, selectors, metadata pools\n\
-           stubs [--root DIR] <macho>  imports that would need zero-return stubs
-           install <dmg or .app>       extract (7z) and copy to ~/Tach-O/Applications,
-                                       write a .desktop launcher
-           launch [--lib <dylib>]... <app or macho>
-                                       start an installed app through the loader
+           stubs [--root DIR] <macho>  imports that would need zero-return stubs\n\
+           install <dmg or .app>       extract (7z) and copy to ~/Tach-O/Applications,\n\
+                                       write a .desktop launcher\n\
+           launch [--lib <dylib>]... <app or macho>\n\
+                                       start an installed app through the loader\n\
            integrate                   make the GUI the .dmg handler (double-click)"
     );
+
 }
 
 fn cmd_map(args: &[String]) {
@@ -181,6 +182,22 @@ fn cmd_bridge(args: &[String]) {
     }
 }
 
+/// A .app bundle passed to run resolves to its main executable, so
+/// `tacho run CotEditor.app` works like `tacho run .../MacOS/CotEditor`.
+fn resolve_run_target(p: &Path) -> PathBuf {
+    if installer::is_app_dir(p) {
+        let b = match bundle::load_bundle(p) {
+            Ok(b) => b,
+            Err(e) => die(&format!("run: {e}")),
+        };
+        if let Some(exec) = b.executable_path {
+            return exec;
+        }
+        die("run: bundle has no main executable (CFBundleExecutable)");
+    }
+    p.to_path_buf()
+}
+
 fn cmd_run(args: &[String]) {
     let mut libs: Vec<String> = Vec::new();
     let mut file = None;
@@ -192,7 +209,7 @@ fn cmd_run(args: &[String]) {
         }
     }
     let Some(f) = file else { die("run: need a file") };
-    let (data, img) = load_any(Path::new(&f));
+    let (data, img) = load_any(&resolve_run_target(Path::new(&f)));
     let mut deps: Vec<(macho::Image, Vec<u8>)> = Vec::new();
     for p in &libs {
         let (dd, di) = load_any(Path::new(p));
