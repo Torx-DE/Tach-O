@@ -27,10 +27,15 @@ pub struct ClassRuntime {
 
 #[derive(Default)]
 pub struct ObjcRuntime {
-    /// runtime class address -> class
+    /// runtime class address -> class. Metaclasses are registered here
+    /// too: their method lists ARE the class methods, and dispatch
+    /// reaches them naturally through a class object's isa.
     pub classes: HashMap<usize, ClassRuntime>,
     /// selector string pointer -> name, the sel_registerName table
     pub sels: HashMap<usize, String>,
+    /// addresses that are the isa target of some other entry: these are
+    /// metaclasses and must not be returned by objc_getClass
+    pub is_meta: std::collections::HashSet<usize>,
 }
 
 static RUNTIME: OnceLock<ObjcRuntime> = OnceLock::new();
@@ -40,6 +45,12 @@ static RUNTIME: OnceLock<ObjcRuntime> = OnceLock::new();
 pub fn build(img: &Image, data: &[u8], m: &MappedImage) -> ObjcRuntime {
     let info = objc::extract(img, data);
     let mut rt = ObjcRuntime::default();
+    let mut present: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for cls in &info.classes {
+        if cls.vmaddr != 0 {
+            present.insert(cls.vmaddr);
+        }
+    }
     for cls in &info.classes {
         if cls.vmaddr == 0 {
             continue;
@@ -52,6 +63,10 @@ pub fn build(img: &Image, data: &[u8], m: &MappedImage) -> ObjcRuntime {
             entry.methods.insert(mth.sel.clone(), mth.imp + m.slide);
         }
         rt.classes.insert((cls.vmaddr + m.slide) as usize, entry);
+        // an isa target inside this image is that class's metaclass
+        if cls.meta_vmaddr != 0 && present.contains(&cls.meta_vmaddr) {
+            rt.is_meta.insert((cls.meta_vmaddr + m.slide) as usize);
+        }
     }
     for (sel, vm) in &info.selector_addrs {
         if *vm != 0 {
@@ -84,7 +99,7 @@ pub extern "C" fn tacho_objc_getClass(name: *const u8) -> usize {
     };
     rt.classes
         .iter()
-        .find(|(_, c)| c.name == name)
+        .find(|(addr, c)| c.name == name && !rt.is_meta.contains(addr))
         .map(|(addr, _)| *addr)
         .unwrap_or(0)
 }
@@ -115,6 +130,23 @@ pub unsafe extern "C" fn tacho_objc_msgSend(
     a2: usize,
 ) -> usize {
     dispatch_with(registered(), obj, sel, a1, a2)
+}
+
+/// objc_getClass against an explicit runtime (the class, never a
+/// metaclass).
+pub fn class_by_name(rt: &ObjcRuntime, name: &str) -> Option<usize> {
+    rt.classes
+        .iter()
+        .find(|(addr, c)| c.name == name && !rt.is_meta.contains(addr))
+        .map(|(addr, _)| *addr)
+}
+
+/// Merge another image's registrations into `dst` (keyed by runtime
+/// address, so distinct mappings never collide).
+pub fn merge(dst: &mut ObjcRuntime, other: ObjcRuntime) {
+    dst.classes.extend(other.classes);
+    dst.sels.extend(other.sels);
+    dst.is_meta.extend(other.is_meta);
 }
 
 /// Dispatch against an explicit runtime; the process-wide registry is a
