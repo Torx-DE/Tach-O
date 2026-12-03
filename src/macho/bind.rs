@@ -73,8 +73,8 @@ pub fn parse_rebases(image: &Image, data: &[u8], span: Span) -> Vec<Rebase> {
         match opcode {
             0 => break, // REBASE_OPCODE_DONE
             1 => {
+                // SET_TYPE_IMM carries the type in its immediate nibble
                 kind = imm as u8;
-                let _t = read_uleb(buf, &mut p); // type again (uleb)
             }
             2 => {
                 seg_idx = imm as usize;
