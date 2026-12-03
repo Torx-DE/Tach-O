@@ -13,7 +13,7 @@
 //!   objc <macho>                     ObjC classes, selectors, metadata pools
 //!   stubs [--root DIR] <macho>       imports that would need stubs
 
-use tacho_lib::{bundle, macho, sandbox, scan};
+use tacho_lib::{bundle, macho, macho::bridge, sandbox, scan};
 
 use macho::{bind, loader, FatFile, MachError, CPU_X86_64};
 use std::io::Write as _;
@@ -53,6 +53,7 @@ fn main() {
         "list-missing" => cmd_list_missing(&args[1..]),
         "map" => cmd_map(&args[1..]),
         "run" => cmd_run(&args[1..]),
+        "bridge" => cmd_bridge(&args[1..]),
         "sandbox" => cmd_sandbox(&args[1..]),
         "objc" => cmd_objc(&args[1..]),
         "stubs" => cmd_stubs(&args[1..]),
@@ -63,7 +64,7 @@ fn main() {
 
 fn print_usage() {
     outln!(
-        "Usage: tacho <info|imports|exports|env|list-missing|map|run|sandbox|objc|stubs> [args...]\n\
+        "Usage: tacho <info|imports|exports|env|list-missing|map|run|bridge|sandbox|objc|stubs> [args...]\n\
          \n\
            info <macho>\n\
            imports <macho>\n\
@@ -71,7 +72,10 @@ fn print_usage() {
            env <app.app>\n\
            list-missing [--root DIR] [--json] <program or .app>\n\
            map [--child] <macho>       segment mapping dry run, optionally forked\n\
-           run <macho>                 map, rebase and jump to entry in a child\n\
+           run <macho>                 map, apply fixups and jump to entry in a child
+           bridge [--call Class sel] <macho>
+                                       register ObjC metadata as the runtime;
+                                       --call dispatches a message in a child\n\
            sandbox <path> <cmd>        restrict fs access to <path>, then run <cmd>\n\
            objc [-v|--json] <macho>    classes, methods, selectors, metadata pools\n\
            stubs [--root DIR] <macho>  imports that would need zero-return stubs"
@@ -121,6 +125,49 @@ fn cmd_objc(args: &[String]) {
         outln!("{}", info.to_json());
     } else {
         outln!("{}", info.report(verbose));
+    }
+}
+
+fn cmd_bridge(args: &[String]) {
+    let mut call: Option<(String, String)> = None;
+    let mut file = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--call" => {
+                let cls = it.next().cloned().unwrap_or_default();
+                let sel = it.next().cloned().unwrap_or_default();
+                if cls.is_empty() || sel.is_empty() {
+                    die("bridge: --call needs a class and a selector");
+                }
+                call = Some((cls, sel));
+            }
+            other => file = Some(other.to_string()),
+        }
+    }
+    let Some(f) = file else { die("bridge: need a file") };
+    let (data, img) = load_any(Path::new(&f));
+    if let Some((cls, sel)) = call {
+        match loader::bridge_call_in_child(&img, &data, &cls, &sel) {
+            Ok(code) => outln!("dispatch {cls} {sel} -> status {code}"),
+            Err(e) => die(&format!("bridge: {e}")),
+        }
+        return;
+    }
+    let m = match loader::map_image(&img, &data) {
+        Ok(m) => m,
+        Err(e) => die(&format!("bridge: {e}")),
+    };
+    let (c, mth, sels) = bridge::install(&img, &data, &m);
+    outln!("registered {c} classes, {mth} methods, {sels} selectors");
+    if let Some(rt) = bridge::registered() {
+        for (addr, cls) in rt.classes.iter().take(5) {
+            outln!("  {} at 0x{:x} ({} methods)", cls.name, addr, cls.methods.len());
+        }
+        let sample = bridge::runtime_symbols();
+        for (name, addr) in sample {
+            outln!("  {} -> 0x{:x}", name, addr);
+        }
     }
 }
 
