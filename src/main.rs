@@ -554,7 +554,19 @@ fn cmd_install(args: &[String]) {
     if args.is_empty() {
         die("install: need a .dmg image or an .app bundle");
     }
-    let src = expand_tilde(&args[0]);
+    // reject flags instead of treating them as file names: "install -o X"
+    // used to try to install a file literally named "-o"
+    let mut positional: Vec<&String> = Vec::new();
+    for a in args {
+        if a.len() > 1 && a.starts_with('-') {
+            die(&format!(
+                "install: unknown flag {a} (install takes a .dmg or .app; \
+                 it installs to ~/Tach-O/Applications)"
+            ));
+        }
+        positional.push(a);
+    }
+    let src = expand_tilde(positional[0]);
     let (apps_root, desktop_dir) = installer::default_paths();
     match installer::install(&src, &apps_root, &desktop_dir, "tacho") {
         Ok(o) => {
@@ -613,7 +625,11 @@ fn complete_shim_closure(
     deps: &mut Vec<(macho::Image, Vec<u8>)>,
     cmd: &str,
 ) {
-    let shim_root = PathBuf::from(bundle::DEFAULT_SHIM_ROOT);
+    // TACHO_SHIM_ROOT overrides the install location — handy for testing
+    // against an extracted reef tree without installing it
+    let shim_root = std::env::var("TACHO_SHIM_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(bundle::DEFAULT_SHIM_ROOT));
     if !shim_root.is_dir() {
         return;
     }
@@ -623,6 +639,9 @@ fn complete_shim_closure(
             break;
         }
         for p in add {
+            if std::env::var("TACHO_BRIDGE_LOG").as_deref() == Ok("1") {
+                outln!("stage: shim dep {}", p.display());
+            }
             // load_any dies on hard errors, so any shim reaching here loads
             let (dd, di) = load_any(&p);
             deps.push((di, dd));

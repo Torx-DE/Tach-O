@@ -95,13 +95,36 @@ pub extern "C" fn tacho_objc_getClass(name: *const u8) -> usize {
         return 0;
     };
     let Some(rt) = registered() else {
+        log_miss("class", name.as_str(), "no runtime");
         return 0;
     };
-    rt.classes
+    let hit = rt
+        .classes
         .iter()
         .find(|(addr, c)| c.name == name && !rt.is_meta.contains(addr))
-        .map(|(addr, _)| *addr)
-        .unwrap_or(0)
+        .map(|(addr, _)| *addr);
+    if hit.is_none() {
+        log_miss("class", name.as_str(), "not registered");
+    }
+    hit.unwrap_or(0)
+}
+
+/// Rate-limited diagnostics for runtime misses (TACHO_BRIDGE_LOG=1):
+/// a shim stuck in a retry loop shows up as one repeated line instead of
+/// an unbounded stream or a silently spinning process.
+pub fn log_miss(kind: &str, name: &str, why: &str) {
+    if std::env::var("TACHO_BRIDGE_LOG").as_deref() != Ok("1") {
+        return;
+    }
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let key = format!("{kind}:{name}:{why}");
+    let mut g = SEEN.lock().unwrap();
+    let set = g.get_or_insert_with(HashSet::new);
+    if set.insert(key) {
+        eprintln!("bridge: {kind} miss: {name:?} ({why})");
+    }
 }
 
 /// sel_registerName: intern a selector, returning its string pointer.
@@ -111,10 +134,21 @@ pub extern "C" fn tacho_sel_registerName(name: *const u8) -> usize {
         return 0;
     };
     // intern NUL-terminated, like a real runtime's selector table: callers
-    // treat the pointer as a C string, and our dispatch scans for the NUL
-    let mut s = name;
+    // treat the pointer as a C string, and our dispatch scans for the NUL.
+    // Dedupe by name — a retry loop calling this every iteration must not
+    // leak a fresh copy each time.
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static SELS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+    let mut g = SELS.lock().unwrap();
+    let map = g.get_or_insert_with(HashMap::new);
+    if let Some(&p) = map.get(&name) {
+        return p;
+    }
+    let mut s = name.clone();
     s.push('\0');
     let leaked: &'static str = Box::leak(s.into_boxed_str());
+    map.insert(name, leaked.as_ptr() as usize);
     leaked.as_ptr() as usize
 }
 
@@ -181,6 +215,7 @@ pub unsafe fn dispatch_with(
         .cloned()
         .unwrap_or_else(|| sel_str(sel).unwrap_or_default());
     let Some(imp) = cls.methods.get(&sel_name).copied() else {
+        log_miss("selector", &sel_name, &format!("class {}", cls.name));
         return 0;
     };
     let f: extern "C" fn(usize, usize, usize, usize) -> usize =

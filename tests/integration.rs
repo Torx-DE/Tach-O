@@ -1016,14 +1016,15 @@ fn build_chained_exec() -> Vec<u8> {
     // starts_in_image: seg_count, seg_info_offset[1]
     blob.extend_from_slice(&1u32.to_le_bytes());
     blob.extend_from_slice(&8u32.to_le_bytes()); // segment table at blob+28+8
-    // starts_in_segment: size, page_size, pointer_format, segment_offset,
-    // max_valid, pages_count(u16), page_starts[]
+    // starts_in_segment, real dyld layout: size, page_size, segment_index,
+    // segment_offset u32, pointer_format u32, reserved u32, count, starts[]
     blob.extend_from_slice(&24u32.to_le_bytes()); // size = 22 + 2*pages
     blob.extend_from_slice(&4096u16.to_le_bytes()); // page size
-    blob.extend_from_slice(&6u16.to_le_bytes()); // DYLD_CHAINED_PTR_64_OFFSET
-    blob.extend_from_slice(&0x10_0000u64.to_le_bytes()); // segment_offset: vm - mach header
-    blob.extend_from_slice(&0u32.to_le_bytes()); // max_valid_pointer
-    blob.extend_from_slice(&1u16.to_le_bytes()); // pages_count
+    blob.extend_from_slice(&0u16.to_le_bytes()); // segment_index
+    blob.extend_from_slice(&0x10_0000u32.to_le_bytes()); // segment_offset: vm - mach header
+    blob.extend_from_slice(&0u32.to_le_bytes()); // DYLD_CHAINED_PTR_64_OFFSET
+    blob.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    blob.extend_from_slice(&1u16.to_le_bytes()); // page_starts_count
     blob.extend_from_slice(&0u16.to_le_bytes()); // page 0 starts at offset 0
     assert_eq!(blob.len(), 60);
     while blob.len() < 64 {
@@ -1041,8 +1042,9 @@ fn build_chained_exec() -> Vec<u8> {
     blob.extend_from_slice(b"_Foo2\0");
     d.extend_from_slice(&blob);
 
-    // __DATA: two encoded chain entries, real PTR_64_OFFSET layout:
-    // bind bit 63, next 12 bits at 51 (4-byte stride, current-relative)
+    // __DATA: three encoded chain entries, dyld PTR_64_OFFSET layout:
+    // bind bit 63, ordinal in the low 24 bits, next 12 bits at 51..63
+    // with a 4-byte stride
     while d.len() < 512 {
         d.push(0);
     }

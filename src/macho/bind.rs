@@ -267,7 +267,7 @@ pub fn parse_binds(
 /// dyld_chained_fixups: imports table + per-segment chain start tables.
 #[derive(Clone, Debug)]
 pub struct ChainedSegment {
-    pub pointer_format: u16,
+    pub pointer_format: u32,
     /// vmaddr of the segment's first page (chain locations are relative
     /// to this).
     pub segment_offset: u64,
@@ -373,8 +373,9 @@ pub fn parse_chained_fixups(_image: &Image, data: &[u8], span: Span) -> Option<C
 
     // starts list: dyld_chained_starts_in_image { seg_count u32,
     // seg_info_offset[] u32 } then per segment dyld_chained_starts_in_segment
-    // { size u32, page_size u16, pointer_format u16, segment_offset u64,
-    // max_valid_pointer u32, pages_count u32, page_starts[] u16 }
+    // { size u32, page_size u16, segment_index u16, segment_offset u32,
+    // pointer_format u32, reserved u32, page_starts_count u16,
+    // page_starts[] u16 } — count at +20, starts at +22
     let mut segments = Vec::new();
     let mut first_starts: Vec<u64> = Vec::new();
     let mut pointer_format: u32 = 0;
@@ -398,12 +399,16 @@ pub fn parse_chained_fixups(_image: &Image, data: &[u8], span: Span) -> Option<C
             }
             let page_size =
                 u16::from_le_bytes(data[q + 4..q + 6].try_into().unwrap());
-            let pf =
-                u16::from_le_bytes(data[q + 6..q + 8].try_into().unwrap());
+            // segment_index sits at q+6; it only names the load-command
+            // segment, the chain walk keys off segment_offset
             let segment_offset =
-                u64::from_le_bytes(data[q + 8..q + 16].try_into().unwrap());
-            // page_count is a u16 and page_starts starts immediately at
-            // q+22 (struct size = 22 + 2*page_count)
+                u32::from_le_bytes(data[q + 8..q + 12].try_into().unwrap())
+                    as u64;
+            let pf =
+                u32::from_le_bytes(data[q + 12..q + 16].try_into().unwrap());
+            // reserved u32 at q+16; page_starts_count is a u16 at q+20 and
+            // the starts follow at q+22 (size = 22 + 2*count — proven
+            // against CotEditor and the reef shims, not assumed)
             let pages_count =
                 u16::from_le_bytes(data[q + 20..q + 22].try_into().unwrap())
                     as u32;
@@ -419,7 +424,7 @@ pub fn parse_chained_fixups(_image: &Image, data: &[u8], span: Span) -> Option<C
                 page_starts.push(ps);
             }
             if pointer_format == 0 {
-                pointer_format = pf as u32;
+                pointer_format = pf;
             }
             if first_starts.is_empty() {
                 first_starts = page_starts

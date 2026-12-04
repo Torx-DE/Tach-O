@@ -117,12 +117,51 @@ pub fn closure_resolver<'a>(
     slides: &'a [u64],
     stubs: &'a mut StubTable,
 ) -> impl Fn(&str, &str) -> Option<u64> + 'a {
+    // parse each dep's exports once, up front. Doing it per lookup made
+    // resolution quadratic in the closure size: with the reef shims
+    // loaded (90+ images, tries with tens of thousands of exports) the
+    // fixup pass spun for minutes before ever reaching the entry point.
+    let mut maps: Vec<std::collections::HashMap<String, u64>> = Vec::new();
+    for (i, (di, dd)) in deps.iter().enumerate() {
+        let mut m = std::collections::HashMap::new();
+        if let Some(span) = &di.exports_trie {
+            for e in exports::parse_exports(dd, *span) {
+                m.entry(e.name.clone()).or_insert(e.addr + slides[i]);
+            }
+        }
+        if let Some(symtab) = &di.symtab {
+            for e in exports::parse_symtab_exports(dd, *symtab) {
+                m.entry(e.name.clone()).or_insert(e.addr + slides[i]);
+            }
+        }
+        maps.push(m);
+    }
     move |lib, sym| {
+        // two-level lookup: the matched dep, then what it re-exports. The
+        // Foundation shim re-exports libswiftFoundation, and importers bind
+        // Swift-overlay symbols against Foundation's install name — real
+        // dyld follows that re-export chain, so must we.
         for (i, dep) in deps.iter().enumerate() {
             if dep_matches(dep, lib) {
-                if let Some(a) = dep_export(dep, slides[i], sym) {
+                if let Some(&a) = maps[i].get(sym) {
                     return Some(a);
                 }
+                for rname in dep.0.dylibs.iter().filter(|d| d.reexport).map(|d| &d.name) {
+                    for (j, d2) in deps.iter().enumerate() {
+                        if j != i && dep_matches(d2, rname) {
+                            if let Some(&a) = maps[j].get(sym) {
+                                return Some(a);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // flat fallback across the whole closure: some shims bind against
+        // a re-export chain the ordinal does not name directly
+        for m in &maps {
+            if let Some(&a) = m.get(sym) {
+                return Some(a);
             }
         }
         if let Some(addr) = start_shim(sym) {
@@ -133,6 +172,7 @@ pub fn closure_resolver<'a>(
         {
             return Some(addr as u64);
         }
+        bridge::log_miss("stub", sym, &format!("from {lib}"));
         Some(stubs.intern(sym))
     }
 }

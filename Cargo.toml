@@ -20,6 +20,9 @@ path = "src/main.rs"
 name = "tach-o-gui"
 path = "src/bin/tach-o-gui.rs"
 
+[features]
+fixup_debug = []
+
 [dependencies]
 eframe = "0.29"
 arboard = "3"
