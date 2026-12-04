@@ -25,5 +25,5 @@ eframe = "0.29"
 arboard = "3"
 
 [profile.release]
-opt-level = 2
-strip = true
+debug = true
+strip = false

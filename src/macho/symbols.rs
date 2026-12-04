@@ -45,6 +45,16 @@ impl StubTable {
         StubTable { page, next: std::cell::Cell::new(3) }
     }
 
+    /// Base address of the stub region (for crash-reporter mapping).
+    pub fn page(&self) -> usize {
+        self.page
+    }
+
+    /// Length of the stub region.
+    pub const fn region_len() -> usize {
+        STUB_REGION
+    }
+
     /// Address of a fresh zero-return stub. Interior mutability keeps the
     /// resolver closure a plain Fn. When the region runs out, the last
     /// stub is reused: every stub behaves identically (zero-return), so
@@ -115,6 +125,9 @@ pub fn closure_resolver<'a>(
                 }
             }
         }
+        if let Some(addr) = start_shim(sym) {
+            return Some(addr);
+        }
         if let Some((_, addr)) =
             bridge::runtime_symbols().into_iter().find(|(n, _)| *n == sym)
         {
@@ -122,6 +135,53 @@ pub fn closure_resolver<'a>(
         }
         Some(stubs.intern(sym))
     }
+}
+
+/// Guest command-line arguments the start shims answer with. Set by the
+/// loader before fixup application; argv points at a leaked
+/// [path, NULL] array so it stays valid for the guest's lifetime.
+static GUEST_ARGC: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(1);
+static GUEST_ARGV: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Populate the guest's view of argc/argv (Mach-O convention: no leading
+/// program name is assumed by the Swift shims; they answer verbatim).
+pub fn set_guest_args(argc: i32, argv: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    GUEST_ARGC.store(argc, Relaxed);
+    GUEST_ARGV.store(argv as u64, Relaxed);
+}
+
+/// Shims the executable's start flow needs before any framework works:
+/// the Swift `main` wrapper reads CommandLine.argc/unsafeArgv and calls
+/// _exit with the result, and without real shims the zero-return stubs
+/// make the glue fall through into unrelated code (the pc=0 fault).
+/// NSApplicationMain and friends still stub to zero-return.
+fn start_shim(sym: &str) -> Option<u64> {
+    const SWIFT_ARGC: &str = "_$ss11CommandLineO4argcs5Int32VvgZ";
+    const SWIFT_ARGV: &str = "_$ss11CommandLineO10unsafeArgvSpySpys4Int8VGSgGvgZ";
+    match sym {
+        SWIFT_ARGC => Some(shim_guest_argc as extern "C" fn() -> i32 as usize as u64),
+        SWIFT_ARGV => Some(shim_guest_argv as extern "C" fn() -> usize as usize as u64),
+        "_exit" | "exit" => Some(shim_guest_exit as extern "C" fn(i32) -> i32 as usize as u64),
+        _ => None,
+    }
+}
+
+extern "C" fn shim_guest_argc() -> i32 {
+    GUEST_ARGC.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+extern "C" fn shim_guest_argv() -> usize {
+    GUEST_ARGV.load(std::sync::atomic::Ordering::Relaxed) as usize
+}
+
+extern "C" fn shim_guest_exit(code: i32) -> i32 {
+    extern "C" {
+        fn exit(code: i32) -> !;
+    }
+    unsafe { exit(code) }
 }
 
 const PROT_READ: i32 = 1;

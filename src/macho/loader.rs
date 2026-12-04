@@ -48,14 +48,96 @@ const SA_SIGINFO: i32 = 4;
 /// handler can translate a faulting PC back to a guest vmaddr.
 static FAULT_SLIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Child mappings the crash reporter can symbolize against: flat table
+/// of (child start, child end, guest vmaddr base, name pointer) records.
+/// Images leak their name string so the handler can read it without
+/// allocation. Registered before the guest starts; read-only at fault
+/// time, so plain Relaxed loads are enough.
+static FAULT_MAPS: [std::sync::atomic::AtomicU64; 40] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+static FAULT_MAPS_N: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Register a child mapping with the crash reporter. `vm_lo` is the
+/// guest vmaddr that maps to `start`; a zero `vm_lo` marks non-image
+/// maps like the stub table (reported as raw offsets only).
+pub fn register_fault_map(
+    start: usize,
+    len: usize,
+    vm_lo: u64,
+    name: &str,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let i = FAULT_MAPS_N.load(Relaxed) as usize;
+    if (i + 1) * 4 > FAULT_MAPS.len() {
+        return;
+    }
+    let name: &'static str = Box::leak(name.to_string().into_boxed_str());
+    FAULT_MAPS[i * 4].store(start as u64, Relaxed);
+    FAULT_MAPS[i * 4 + 1].store((start + len) as u64, Relaxed);
+    FAULT_MAPS[i * 4 + 2].store(vm_lo, Relaxed);
+    FAULT_MAPS[i * 4 + 3].store(name.as_ptr() as u64, Relaxed);
+    FAULT_MAPS_N.store((i + 1) as u64, Relaxed);
+}
+
 /// Async-signal-safe crash report: the faulting PC as the child sees it,
-/// the guest vmaddr it corresponds to (pc - slide) and the faulting data
-/// address, then exit(128+signal) so the parent reports a code instead of
-/// a bare kill. x86_64 Linux only: RIP sits at offset 168 of ucontext_t
-/// (uc_flags 8 + uc_link 8 + uc_stack 24), si_addr at offset 16 of
-/// siginfo_t.
+/// the guest vmaddr it corresponds to (pc - slide), the faulting data
+/// address, all sixteen GPRs and — for a call through a null pointer —
+/// the return address the call pushed onto the stack, then
+/// exit(128+signal) so the parent reports a code instead of a bare kill.
+/// x86_64 Linux only: gregs sit at offset 40 of ucontext_t (uc_flags 8 +
+/// uc_link 8 + uc_stack 24) in the order R8..R15, RDI, RSI, RBP, RBX,
+/// RDX, RAX, RCX, RSP, with RIP at offset 168, and si_addr at offset 16
+/// of siginfo_t.
 extern "C" fn fault_handler(sig: i32, info: *mut u8, ctx: *mut u8) {
     unsafe {
+        let g = |i: usize| -> u64 {
+            if ctx.is_null() {
+                0
+            } else {
+                *(ctx.add(40 + i * 8) as *const u64)
+            }
+        };
         let pc = if ctx.is_null() {
             0
         } else {
@@ -68,17 +150,123 @@ extern "C" fn fault_handler(sig: i32, info: *mut u8, ctx: *mut u8) {
         };
         let slide = FAULT_SLIDE.load(std::sync::atomic::Ordering::Relaxed);
         let guest = pc.wrapping_sub(slide);
-        let mut buf = [0u8; 160];
+        let mut buf = [0u8; 2048];
         let mut n = 0usize;
         put_str(&mut buf, &mut n, b"tacho: guest fault: signal ");
         put_num(&mut buf, &mut n, sig as u64);
-        put_str(&mut buf, &mut n, b" pc=0x");
+        put_str(&mut buf, &mut n, b" pc=");
         put_hex(&mut buf, &mut n, pc);
-        put_str(&mut buf, &mut n, b" guest=0x");
+        put_str(&mut buf, &mut n, b" guest=");
         put_hex(&mut buf, &mut n, guest);
-        put_str(&mut buf, &mut n, b" addr=0x");
+        put_str(&mut buf, &mut n, b" addr=");
         put_hex(&mut buf, &mut n, addr);
         put_str(&mut buf, &mut n, b"\n");
+        const NAMES: [&[u8]; 16] = [
+            b"r8", b"r9", b"r10", b"r11", b"r12", b"r13", b"r14", b"r15",
+            b"rdi", b"rsi", b"rbp", b"rbx", b"rdx", b"rax", b"rcx", b"rsp",
+        ];
+        for (i, name) in NAMES.iter().enumerate() {
+            put_str(&mut buf, &mut n, b"  ");
+            put_str(&mut buf, &mut n, name);
+            put_str(&mut buf, &mut n, b"=");
+            put_hex(&mut buf, &mut n, g(i));
+            if i % 4 == 3 {
+                put_str(&mut buf, &mut n, b"\n");
+            }
+        }
+        // symbolize an address against the registered child mappings
+        let lookup = |v: u64| -> Option<(u64, u64, &'static str)> {
+            let count = FAULT_MAPS_N.load(std::sync::atomic::Ordering::Relaxed) as usize;
+            for i in 0..count {
+                let start = FAULT_MAPS[i * 4].load(std::sync::atomic::Ordering::Relaxed);
+                let end = FAULT_MAPS[i * 4 + 1].load(std::sync::atomic::Ordering::Relaxed);
+                if start != 0 && v >= start && v < end {
+                    let vm_lo = FAULT_MAPS[i * 4 + 2].load(std::sync::atomic::Ordering::Relaxed);
+                    let p = FAULT_MAPS[i * 4 + 3].load(std::sync::atomic::Ordering::Relaxed)
+                        as *const u8;
+                    // leaked names are plain utf8; read up to 40 bytes
+                    let mut l = 0usize;
+                    while l < 40 && *p.add(l) != 0 {
+                        l += 1;
+                    }
+                    let name = std::str::from_utf8_unchecked(
+                        std::slice::from_raw_parts(p, l),
+                    );
+                    return Some((vm_lo, v - start, name));
+                }
+            }
+            None
+        };
+        // pc == 0 means a call through a null pointer: the return
+        // address of the very call that failed is on top of the stack
+        if pc == 0 {
+            let rsp = g(15);
+            if rsp >= 0x1000 && rsp & 7 == 0 {
+                let ra = *(rsp as *const u64);
+                put_str(&mut buf, &mut n, b"  caller: [rsp]=");
+                put_hex(&mut buf, &mut n, ra);
+                if let Some((vm_lo, off, name)) = lookup(ra) {
+                    put_str(&mut buf, &mut n, b" in ");
+                    put_str(&mut buf, &mut n, name.as_bytes());
+                    put_str(&mut buf, &mut n, b"+");
+                    put_hex(&mut buf, &mut n, off);
+                    if vm_lo != 0 {
+                        put_str(&mut buf, &mut n, b" guest ");
+                        put_hex(&mut buf, &mut n, vm_lo + off);
+                    }
+                }
+                put_str(&mut buf, &mut n, b"\n");
+            }
+        }
+        // registers that land inside a mapping are code/heap pointers
+        // worth symbolizing (return addresses in dep images etc.)
+        for (i, name) in NAMES.iter().enumerate() {
+            if let Some((vm_lo, off, mname)) = lookup(g(i)) {
+                put_str(&mut buf, &mut n, b"  ");
+                put_str(&mut buf, &mut n, name);
+                put_str(&mut buf, &mut n, b" in ");
+                put_str(&mut buf, &mut n, mname.as_bytes());
+                put_str(&mut buf, &mut n, b"+");
+                put_hex(&mut buf, &mut n, off);
+                if vm_lo != 0 {
+                    put_str(&mut buf, &mut n, b" guest ");
+                    put_hex(&mut buf, &mut n, vm_lo + off);
+                }
+                put_str(&mut buf, &mut n, b"\n");
+            }
+        }
+        // poor-man's backtrace: the first stack slots, unfiltered, so
+        // null return slots show their position in the frame chain
+        let rsp = g(15);
+        if rsp >= 0x1000 {
+            for k in 0..24u64 {
+                let v = *((rsp + k * 8) as *const u64);
+                if v < 0x10000 && v != 0 {
+                    continue;
+                }
+                if let Some((vm_lo, off, name)) = lookup(v) {
+                    put_str(&mut buf, &mut n, b"  bt[");
+                    put_num(&mut buf, &mut n, k);
+                    put_str(&mut buf, &mut n, b"]=");
+                    put_hex(&mut buf, &mut n, v);
+                    put_str(&mut buf, &mut n, b" in ");
+                    put_str(&mut buf, &mut n, name.as_bytes());
+                    put_str(&mut buf, &mut n, b"+");
+                    put_hex(&mut buf, &mut n, off);
+                    if vm_lo != 0 {
+                        put_str(&mut buf, &mut n, b" guest ");
+                        put_hex(&mut buf, &mut n, vm_lo + off);
+                    }
+                    put_str(&mut buf, &mut n, b"\n");
+                } else {
+                    put_str(&mut buf, &mut n, b"  bt[");
+                    put_num(&mut buf, &mut n, k);
+                    put_str(&mut buf, &mut n, b"]=");
+                    put_hex(&mut buf, &mut n, v);
+                    put_str(&mut buf, &mut n, b"\n");
+                }
+            }
+        }
         // write(2) via the raw syscall: declaring an extern named
         // `write` clashes with the standard library's runtime symbol
         syscall(1, 2i64, buf.as_ptr(), n as usize);
@@ -743,6 +931,51 @@ pub fn seal_protections(m: &MappedImage) {
     }
 }
 
+/// Register the loader binary's own executable mapping, so frames inside
+/// the Rust runtime (the ObjC bridge dispatch) show up in the crash
+/// reporter's backtrace. vm offset 0: symbolize offline against the
+/// binary instead.
+fn register_self_text() {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return;
+    };
+    let exe = exe.to_string_lossy().into_owned();
+    for line in maps.lines() {
+        let mut f = line.split_whitespace();
+        let range = f.next().unwrap_or("");
+        let perms = f.next().unwrap_or("");
+        let path = f.next_back().unwrap_or("");
+        if path != exe || !perms.contains('x') {
+            continue;
+        }
+        let Some((s, e)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(s), Ok(e)) = (
+            usize::from_str_radix(s, 16),
+            usize::from_str_radix(e, 16),
+        ) else {
+            continue;
+        };
+        register_fault_map(s, e - s, 0, "<tacho>");
+        return;
+    }
+}
+
+/// Lowest loadable vmaddr of an image: what maps at the reservation base.
+fn img_low_vmaddr(img: &Image) -> u64 {
+    img.segments
+        .iter()
+        .filter(|s| s.vmsize > 0 && s.filesize > 0)
+        .map(|s| s.vmaddr)
+        .min()
+        .unwrap_or(0)
+}
+
 /// Translate the entry point: LC_MAIN stores a file offset; the executable
 /// vmaddr is wherever the segment holding that offset starts.
 pub fn entry_vmaddr(img: &Image) -> Option<u64> {
@@ -805,11 +1038,13 @@ pub fn run_with_closure(
             Ok(m) => m,
             Err(_) => unsafe { _exit(126) },
         };
+        register_fault_map(m.base, m.total, m.slide + img_low_vmaddr(img), &img.path);
         // map the dependency closure; slides recorded for the resolver
         let mut dep_maps: Vec<crate::macho::loader::MappedImage> = Vec::new();
         let mut slides: Vec<u64> = Vec::new();
         for (di, dd) in deps {
             if let Ok(dm) = map_image(di, dd) {
+                register_fault_map(dm.base, dm.total, dm.slide + img_low_vmaddr(di), &di.path);
                 slides.push(dm.slide);
                 dep_maps.push(dm);
             }
@@ -817,6 +1052,17 @@ pub fn run_with_closure(
         // combined symbol universe: closure exports, then objc runtime
         // entry points, then interned zero-return stubs
         let mut stubs = symbols::StubTable::new();
+        register_fault_map(stubs.page(), symbols::StubTable::region_len(), 0, "<stubs>");
+        // the guest's start glue reads argc/argv through Swift getters;
+        // give it the executable path as argv[0]
+        {
+            let path: &'static str = Box::leak(img.path.clone().into_boxed_str());
+            let cpath: &'static std::ffi::CStr =
+                Box::leak(std::ffi::CString::new(path).unwrap().into_boxed_c_str());
+            let argv: &'static [*mut std::os::raw::c_char] =
+                Box::leak(Box::new([cpath.as_ptr() as *mut _, std::ptr::null_mut()]));
+            symbols::set_guest_args(1, argv.as_ptr() as usize);
+        }
         let resolver = symbols::closure_resolver(deps, &slides, &mut stubs);
         let resolve: Resolver<'_> = &resolver;
         apply_rebases(img, data, &m);
@@ -848,6 +1094,7 @@ pub fn run_with_closure(
             e + m.slide,
             dep_maps.len()
         );
+        register_self_text();
         install_fault_reporter(m.slide);
         let f: unsafe extern "C" fn() -> ! = unsafe { std::mem::transmute(e + m.slide) };
         unsafe { f() };
@@ -894,6 +1141,17 @@ pub fn bridge_call_in_child(
         };
         apply_rebases(img, data, &m);
         let mut stubs = symbols::StubTable::new();
+        register_fault_map(stubs.page(), symbols::StubTable::region_len(), 0, "<stubs>");
+        // the guest's start glue reads argc/argv through Swift getters;
+        // give it the executable path as argv[0]
+        {
+            let path: &'static str = Box::leak(img.path.clone().into_boxed_str());
+            let cpath: &'static std::ffi::CStr =
+                Box::leak(std::ffi::CString::new(path).unwrap().into_boxed_c_str());
+            let argv: &'static [*mut std::os::raw::c_char] =
+                Box::leak(Box::new([cpath.as_ptr() as *mut _, std::ptr::null_mut()]));
+            symbols::set_guest_args(1, argv.as_ptr() as usize);
+        }
         let empty: Vec<(Image, Vec<u8>)> = Vec::new();
         let slides: Vec<u64> = Vec::new();
         let resolver = symbols::closure_resolver(&empty, &slides, &mut stubs);
