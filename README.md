@@ -17,29 +17,6 @@ Mach-O shims, backed by two ELF host libraries for graphics and system
 services. Tach-O implements the analysis core of that machinery and is
 growing into a full loader.
 
-## What works right now
-
-- Mach-O parsing: fat archives, headers, load commands, segments, sections,
-  dylibs, rpaths, ObjC section inventory
-- Symbol binding: rebase opcode interpreter, classic bind / weak-bind /
-  lazy-bind interpreters, chained fixups (import formats 0, 1 and 2)
-- Export tables: the standard ld64 export trie plus the variant encoding the
-  reef shims use, and `LC_SYMTAB` extraction for unstripped images
-- Bundles: `.app` resolution, XML `Info.plist` reading, `@rpath`,
-  `@loader_path` and `@executable_path` expansion
-- Dependency analysis: a `list-missing` style analyzer with text and JSON
-  output, mapping `/System/...` names onto a shim root
-- Segment mapping dry run: reserves an anonymous region, copies each segment
-  in with its requested protection and reports the layout
-- Sandbox: a Landlock ruleset builder using raw syscalls, applied to the
-  current process before spawning a command (needs kernel 5.13+)
-- ObjC runtime bridge: classes, per-class method lists with IMP addresses
-  (relative and classic encodings), selectors and string pools registered
-  into a working runtime that exposes `objc_msgSend`, `objc_getClass`,
-  `sel_registerName` and dispatches real IMPs in the mapped image
-- Stub planning: imports from absent libraries, listed per library as the
-  set a future runtime would satisfy with zero-return stubs
-
 ## Build
 
 ```sh
@@ -88,7 +65,7 @@ tests/integration.rs   tests on synthetic fixtures
 
 ## Installing apps, desktop style
 
-`tacho-gui` is the Cutefish-style installer (dark mode): drop a .dmg on
+`tacho-gui` is the installer (dark mode): drop a .dmg on
 the window (or pick one), it extracts with 7z, copies the .app bundle to
 `~/Tach-O/Applications` and writes a `.desktop` launcher to
 `~/.local/share/applications` that starts the app through the loader —
@@ -98,26 +75,6 @@ and other freedesktop file managers. Failures surface the installer's
 full operation log in a copyable pane. Headless equivalent:
 `tacho install <dmg or .app>`.
 
-## Status and roadmap
-
-The loader milestones are in place: fixups (classic + chained), a
-metaclass-aware ObjC runtime bridge, a symbol universe with W^X-safe
-zero-return stubs, and dependency-closure loading with cross-image bind
-resolution (an executable calls into a mapped dylib and the return value
-becomes its exit status). Remaining:
-
-1. Load real shim frameworks under the closure: CoreFoundation and
-   friends depend on libc++abi, system malloc and other symbols whose
-   hosts must come from the reef ELF side
-2. Chained-fixup import pool quirk in the Swift shims (suffix-shared
-   names) so SwiftUI-class shims get correct binds
-3. Metaclass chains beyond direct isa targets (root-class back edges)
-
-See NOTES.md for the reverse-engineering findings about reef and the
-shim binaries that drive this roadmap.
-3. A host bridge compatible with the `reef_appkit_host_interface` vtable so
-   shim frameworks can render through Wayland and EGL
-4. Avahi, RealtimeKit and journald service integration
 
 ## Acknowledgements
 
