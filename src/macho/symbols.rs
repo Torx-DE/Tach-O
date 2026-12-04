@@ -18,17 +18,21 @@ pub struct StubTable {
 
 const STUB: &[u8] = &[0x31, 0xc0, 0xc3]; // xor eax,eax; ret
 
+/// 1 MiB of stubs (~349k entries). A single page capped the table at
+/// 1364 stubs, and real executables intern thousands at once —
+/// CotEditor references 4071 missing system symbols, and the first call
+/// to a stub past the page end fetched from unmapped memory.
+const STUB_REGION: usize = 0x10_0000;
+
 impl StubTable {
-    /// RWX page when the kernel allows it; otherwise a leaked heap buffer
-    /// (calls would fault, which is the honest degradation path anyway).
+    /// Filled with the stub pattern while writable and then sealed
+    /// read-execute: works under W^X policies that refuse RWX maps, and
+    /// every stub is identical so interning never writes.
     pub fn new() -> StubTable {
-        // one page, filled with the stub pattern while writable and then
-        // sealed read-execute: works under W^X policies that refuse RWX
-        // maps, and every stub is identical so interning never writes
-        let page = libc_mmap_anon(0x1000);
+        let page = libc_mmap_anon(STUB_REGION);
         unsafe {
             let mut off = 0usize;
-            while off + STUB.len() <= 0x1000 {
+            while off + STUB.len() <= STUB_REGION {
                 std::ptr::copy_nonoverlapping(
                     STUB.as_ptr(),
                     (page + off) as *mut u8,
@@ -36,17 +40,23 @@ impl StubTable {
                 );
                 off += STUB.len();
             }
-            libc_mprotect(page, 0x1000, PROT_READ | PROT_EXEC);
+            libc_mprotect(page, STUB_REGION, PROT_READ | PROT_EXEC);
         }
         StubTable { page, next: std::cell::Cell::new(3) }
     }
 
     /// Address of a fresh zero-return stub. Interior mutability keeps the
-    /// resolver closure a plain Fn.
+    /// resolver closure a plain Fn. When the region runs out, the last
+    /// stub is reused: every stub behaves identically (zero-return), so
+    /// sharing one is always better than an unmapped address.
     pub fn intern(&self, _sym: &str) -> u64 {
-        let addr = (self.page + self.next.get()) as u64;
-        self.next.set(self.next.get() + STUB.len());
-        addr
+        let n = self.next.get();
+        if n + STUB.len() <= STUB_REGION {
+            self.next.set(n + STUB.len());
+            (self.page + n) as u64
+        } else {
+            (self.page + STUB_REGION - STUB.len()) as u64
+        }
     }
 }
 
