@@ -792,15 +792,15 @@ fn build_chained_exec() -> Vec<u8> {
     blob.extend_from_slice(&1u32.to_le_bytes());
     blob.extend_from_slice(&8u32.to_le_bytes()); // segment table at blob+28+8
     // starts_in_segment: size, page_size, pointer_format, segment_offset,
-    // max_valid, pages_count, page_starts[]
-    blob.extend_from_slice(&26u32.to_le_bytes()); // size
+    // max_valid, pages_count(u16), page_starts[]
+    blob.extend_from_slice(&24u32.to_le_bytes()); // size = 22 + 2*pages
     blob.extend_from_slice(&4096u16.to_le_bytes()); // page size
-    blob.extend_from_slice(&2u16.to_le_bytes()); // DYLD_CHAINED_PTR_64_OFFSET
-    blob.extend_from_slice(&0x20_0000u64.to_le_bytes()); // segment_offset
+    blob.extend_from_slice(&6u16.to_le_bytes()); // DYLD_CHAINED_PTR_64_OFFSET
+    blob.extend_from_slice(&0x10_0000u64.to_le_bytes()); // segment_offset: vm - mach header
     blob.extend_from_slice(&0u32.to_le_bytes()); // max_valid_pointer
-    blob.extend_from_slice(&1u32.to_le_bytes()); // pages_count
+    blob.extend_from_slice(&1u16.to_le_bytes()); // pages_count
     blob.extend_from_slice(&0u16.to_le_bytes()); // page 0 starts at offset 0
-    assert_eq!(blob.len(), 62);
+    assert_eq!(blob.len(), 60);
     while blob.len() < 64 {
         blob.push(0);
     }
@@ -810,14 +810,15 @@ fn build_chained_exec() -> Vec<u8> {
     blob.extend_from_slice(b"_Foo\0");
     d.extend_from_slice(&blob);
 
-    // __DATA: two encoded chain entries
+    // __DATA: two encoded chain entries, real PTR_64_OFFSET layout:
+    // bind bit 63, next 12 bits at 51 (4-byte stride, current-relative)
     while d.len() < 512 {
         d.push(0);
     }
-    let target = 0x10_0000u64; // image offset of __DATA from the base
-    let rebase = (target << 21) | 8u64; // next entry 8 bytes ahead
+    let target = 0x10_0000u64; // __DATA vm offset from the mach header
+    let rebase = (2u64 << 51) | target; // next=2 slots (8 bytes) ahead, bind=0
     d.extend_from_slice(&rebase.to_le_bytes());
-    let chained_bind = 0x1000u64; // next=0, bind=1, ordinal=0, addend=0
+    let chained_bind = 1u64 << 63; // bind bit set, import index 0, next=0
     d.extend_from_slice(&chained_bind.to_le_bytes());
 
     d[cf_pos + 8..cf_pos + 12].copy_from_slice(&cf_off.to_le_bytes());

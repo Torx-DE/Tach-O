@@ -316,24 +316,41 @@ pub fn parse_chained_fixups(_image: &Image, data: &[u8], span: Span) -> Option<C
             .into_owned()
     };
     let mut imports = Vec::new();
+    // record stride: trust the array geometry (symbols_offset ends the
+    // imports array) over the imports_format field — real executables
+    // declare format 1 while packing count*4-byte records
+    let stride = if imports_count > 0 && symbols_offset > imports_offset {
+        ((symbols_offset - imports_offset) / imports_count) as usize
+    } else {
+        match imports_format {
+            0 => 4,
+            1 => 8,
+            2 => 16,
+            _ => return None,
+        }
+    };
+    let addend_stride = match stride {
+        4 => 0usize,
+        8 => 4usize,
+        16 => 8usize,
+        _ => return None,
+    };
     for i in 0..imports_count as usize {
         // records: format 0 = dyld_chained_import (4 bytes), 1 =
         // dyld_chained_import_addend (8), 2 = dyld_chained_import_addend64 (16)
-        let (stride, addend_stride) = match imports_format {
-            0 => (4usize, 0usize),
-            1 => (8usize, 4usize),
-            2 => (16usize, 8usize),
-            _ => return None,
-        };
         let e = base + imports_offset as usize + i * stride;
         if e + stride > data.len() {
             break;
         }
         let w = u32::from_le_bytes(data[e..e + 4].try_into().unwrap());
-        let (ordinal, weak, lazy, name_off) = if imports_format == 2 {
-            (w & 0xFFFF, w >> 16 & 1, w >> 17 & 1, w >> 18)
+        // dyld_chained_import{,_addend}: lib_ordinal:8, weak:1, reserved:1,
+        // symbol_name_offset:22; addend64 keeps a u64: ordinal:16, weak:1,
+        // reserved:15, name:32
+        let (ordinal, weak, name_off) = if addend_stride == 8 {
+            let v = u64::from_le_bytes(data[e..e + 8].try_into().unwrap());
+            ((v & 0xFFFF) as u32, (v >> 16) & 1 == 1, (v >> 32) as u32)
         } else {
-            (w & 0xFF, w >> 8 & 1, w >> 9 & 1, w >> 10)
+            (w & 0xFF, (w >> 8) & 1 == 1, w >> 10)
         };
         let ordinal = ordinal as i16 as i64; // special ordinals are negative
         let addend = if addend_stride == 0 {
@@ -346,8 +363,8 @@ pub fn parse_chained_fixups(_image: &Image, data: &[u8], span: Span) -> Option<C
         imports.push(Import {
             lib_ordinal: ordinal,
             name: name_at(name_off),
-            weak: weak != 0,
-            lazy: lazy != 0,
+            weak,
+            lazy: false,
             addend,
         });
     }
@@ -383,10 +400,13 @@ pub fn parse_chained_fixups(_image: &Image, data: &[u8], span: Span) -> Option<C
                 u16::from_le_bytes(data[q + 6..q + 8].try_into().unwrap());
             let segment_offset =
                 u64::from_le_bytes(data[q + 8..q + 16].try_into().unwrap());
+            // page_count is a u16 and page_starts starts immediately at
+            // q+22 (struct size = 22 + 2*page_count)
             let pages_count =
-                u32::from_le_bytes(data[q + 20..q + 24].try_into().unwrap());
+                u16::from_le_bytes(data[q + 20..q + 22].try_into().unwrap())
+                    as u32;
             let mut page_starts = Vec::new();
-            let mut qp = q + 24;
+            let mut qp = q + 22;
             for _ in 0..pages_count {
                 if qp + 2 > data.len() {
                     break; // malformed/truncated page-start table

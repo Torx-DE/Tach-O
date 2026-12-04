@@ -603,6 +603,16 @@ pub fn apply_binds(
 /// chained fixups use a nonstandard import-name pool (suffix-shared), so
 /// names may come out garbled there until that quirk is reverse-engineered
 /// properly; the encoding below follows the dyld specification.
+/// Apply dyld chained fixups (64-bit pointer formats) to a mapped image:
+/// rebase entries get the load address added, bind entries index the
+/// imports array and go through the same resolution as classic binds.
+/// Encoding per dyld's fixup-chains.h: bind is bit 63, the 12-bit next
+/// field sits at bits 51..62 with a 4-byte stride relative to the current
+/// entry, binds carry a 24-bit index into the imports array plus an 8-bit
+/// addend, and rebases a 36-bit target with an 8-bit high prefix.
+/// Format 2 (PTR_64) targets are full vmaddrs; format 6 (PTR_64_OFFSET)
+/// targets are offsets from the mach header. Chain locations are
+/// header-relative VM offsets, and the header maps exactly at m.base.
 pub fn apply_chained_fixups(
     img: &Image,
     data: &[u8],
@@ -630,41 +640,45 @@ pub fn apply_chained_fixups(
         .map(|s| s.vmaddr + s.vmsize)
         .max()
         .unwrap_or(0);
+    let mapped_len = hi - lo;
     let self_exports = img.self_exports(data);
     let mut seen_missing = std::collections::BTreeSet::new();
     for seg in &cf.segments {
-        // only the two 64-bit encodings are applied
-        if seg.pointer_format != 1 && seg.pointer_format != 2 {
+        // format 1 is ARM64E authenticated pointers; not applied here
+        if seg.pointer_format != 2 && seg.pointer_format != 6 {
             continue;
         }
         for (page, &start) in seg.page_starts.iter().enumerate() {
             if start == 0xFFFF {
-                continue; // no fixups on this page
+                continue; // DYLD_CHAINED_PTR_START_NONE: no fixups on the page
             }
             if start & 0x8000 != 0 {
-                continue; // multi-start overflow table: rare, not applied yet
+                continue; // multi-start overflow: 32-bit formats only
             }
-            let mut loc = seg.segment_offset
-                + page as u64 * seg.page_size as u64
-                + start as u64;
+            let page_base =
+                seg.segment_offset + page as u64 * seg.page_size as u64;
+            let mut loc = page_base + start as u64;
             loop {
-                if loc < lo || loc + 8 > hi {
+                if loc + 8 > mapped_len {
                     break;
                 }
-                let p = (m.base as u64 + loc - lo) as *mut u64;
+                let p = (m.base as u64 + loc) as *mut u64;
                 let raw = unsafe { *p };
-                let next = raw & 0xFFF;
-                let is_bind = (raw >> 12) & 1 == 1;
-                if is_bind {
-                    let ordinal = ((raw >> 13) & 0xFF_FFFF) as usize;
-                    let addend = (((raw >> 37) & 0xFF) as u8) as i8 as i64;
-                    let idx = ordinal.min(cf.imports.len().saturating_sub(1));
+                let next = (raw >> 51) & 0xFFF;
+                if (raw >> 63) & 1 == 1 {
+                    // bind: the 24-bit field indexes the imports array,
+                    // the next 8 bits are a chain-local addend
+                    let idx = (raw & 0xFF_FFFF) as usize;
+                    let Some(entry) = cf.imports.get(idx) else {
+                        break;
+                    };
+                    let chain_addend = ((raw >> 24) & 0xFF) as u8 as i8 as i64;
                     let import = bind::Import {
-                        lib_ordinal: ordinal as i64,
-                        name: cf.imports.get(idx).map(|i| i.name.clone()).unwrap_or_default(),
-                        weak: cf.imports.get(idx).map(|i| i.weak).unwrap_or(false),
+                        lib_ordinal: entry.lib_ordinal,
+                        name: entry.name.clone(),
+                        weak: entry.weak,
                         lazy: false,
-                        addend,
+                        addend: entry.addend + chain_addend,
                     };
                     let value = match resolve_one(img, &self_exports, resolve, &import) {
                         Some(v) => {
@@ -685,25 +699,28 @@ pub fn apply_chained_fixups(
                         *p = value;
                     }
                 } else {
-                    // rebase: PTR_64 carries a full vmaddr built from the
-                    // 36-bit target (bits 21..56) plus high8 (bits 13..20);
-                    // PTR_64_OFFSET stores an image-relative offset instead
-                    let bits = (raw >> 21) & 0xF_FFFF_FFFF;
-                    let high8 = (raw >> 13) & 0xFF;
-                    let value = if seg.pointer_format == 2 {
-                        lo + bits + m.slide
+                    // rebase: 36-bit target plus an 8-bit high prefix
+                    let target = raw & 0xF_FFFF_FFFF;
+                    let high8 = (raw >> 36) & 0xFF;
+                    let value = if seg.pointer_format == 6 {
+                        // PTR_64_OFFSET: offset from the mach header
+                        m.base as u64 + ((high8 << 56) | target)
                     } else {
-                        (high8 << 56) + bits + m.slide
+                        // PTR_64: full vmaddr
+                        m.base as u64 + ((high8 << 56) | target).wrapping_sub(lo)
                     };
                     unsafe {
                         *p = value;
                     }
                     counts.resolved += 1;
                 }
-                if next == 0 {
+                if next == 0 || next == 0xFFF {
                     break;
                 }
-                loc += next;
+                // next strides forward from the CURRENT entry (proved
+                // against real chains: consecutive GOT slots carry
+                // consecutive import indices with next=2, i.e. +8 bytes)
+                loc += next * 4;
             }
         }
     }
