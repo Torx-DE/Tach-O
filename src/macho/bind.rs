@@ -316,17 +316,19 @@ pub fn parse_chained_fixups(_image: &Image, data: &[u8], span: Span) -> Option<C
             .into_owned()
     };
     let mut imports = Vec::new();
-    // record stride: trust the array geometry (symbols_offset ends the
-    // imports array) over the imports_format field — real executables
-    // declare format 1 while packing count*4-byte records
-    let stride = if imports_count > 0 && symbols_offset > imports_offset {
-        ((symbols_offset - imports_offset) / imports_count) as usize
-    } else {
-        match imports_format {
-            0 => 4,
-            1 => 8,
-            2 => 16,
-            _ => return None,
+    // imports_format is 1-based per fixup-chains.h: 1 = CHAINED_IMPORT
+    // (4 bytes), 2 = CHAINED_IMPORT_ADDEND (8), 3 = CHAINED_IMPORT_ADDEND64
+    // (16). Array geometry as a fallback for out-of-range values.
+    let stride = match imports_format {
+        1 => 4usize,
+        2 => 8usize,
+        3 => 16usize,
+        _ => {
+            if imports_count > 0 && symbols_offset > imports_offset {
+                ((symbols_offset - imports_offset) / imports_count) as usize
+            } else {
+                return None;
+            }
         }
     };
     let addend_stride = match stride {
@@ -343,14 +345,14 @@ pub fn parse_chained_fixups(_image: &Image, data: &[u8], span: Span) -> Option<C
             break;
         }
         let w = u32::from_le_bytes(data[e..e + 4].try_into().unwrap());
-        // dyld_chained_import{,_addend}: lib_ordinal:8, weak:1, reserved:1,
-        // symbol_name_offset:22; addend64 keeps a u64: ordinal:16, weak:1,
-        // reserved:15, name:32
+        // dyld_chained_import{,_addend}: lib_ordinal:8, weak_import:1,
+        // symbol_name_offset:23 (bits 9..31); addend64 keeps a u64:
+        // ordinal:16, weak:1, reserved:15, name:32
         let (ordinal, weak, name_off) = if addend_stride == 8 {
             let v = u64::from_le_bytes(data[e..e + 8].try_into().unwrap());
             ((v & 0xFFFF) as u32, (v >> 16) & 1 == 1, (v >> 32) as u32)
         } else {
-            (w & 0xFF, (w >> 8) & 1 == 1, w >> 10)
+            (w & 0xFF, (w >> 8) & 1 == 1, w >> 9)
         };
         let ordinal = ordinal as i16 as i64; // special ordinals are negative
         let addend = if addend_stride == 0 {

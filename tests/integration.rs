@@ -609,6 +609,34 @@ fn put_uleb(mut v: u64, out: &mut Vec<u8>) {
 }
 
 /// Export trie with a single regular symbol at `addr`.
+fn export_trie_two(n1: &str, a1: u64, n2: &str, a2: u64) -> Vec<u8> {
+    let mut trie = Vec::new();
+    trie.push(0x00); // root: no terminal data
+    trie.push(0x02); // two edges
+    let mut terms: Vec<Vec<u8>> = Vec::new();
+    for addr in [a1, a2] {
+        let mut term = Vec::new();
+        term.push(0x00); // EXPORT_SYMBOL_FLAGS_KIND_REGULAR
+        put_uleb(addr, &mut term);
+        terms.push(term);
+    }
+    // children follow both edges: child i at root + edge bytes + sum(sizes)
+    let child1 = 2 + (n1.len() + 2) + (n2.len() + 2);
+    let child2 = child1 + terms[0].len() + 2;
+    trie.extend_from_slice(n1.as_bytes());
+    trie.push(0);
+    trie.push(child1 as u8);
+    trie.extend_from_slice(n2.as_bytes());
+    trie.push(0);
+    trie.push(child2 as u8);
+    for term in &terms {
+        trie.push(term.len() as u8);
+        trie.extend_from_slice(term);
+        trie.push(0x00); // terminal nodes still carry an edge count (zero)
+    }
+    trie
+}
+
 fn export_trie_one(name: &str, addr: u64) -> Vec<u8> {
     let mut trie = Vec::new();
     trie.push(0x00); // root: no terminal data
@@ -744,7 +772,7 @@ fn build_chained_exec() -> Vec<u8> {
 
     for (segname, vmaddr, filesize) in [
         (b"__TEXT\0\0\0\0\0\0\0\0\0\0", 0x10_0000u64, 512u64),
-        (b"__DATA\0\0\0\0\0\0\0\0\0\0", 0x20_0000u64, 16u64),
+        (b"__DATA\0\0\0\0\0\0\0\0\0\0", 0x20_0000u64, 24u64),
     ] {
         let mut seg = Vec::new();
         put_u32(0x19, &mut seg);
@@ -773,7 +801,7 @@ fn build_chained_exec() -> Vec<u8> {
         put_u32(0, &mut d);
     }
 
-    let trie = export_trie_one("_Foo", 0x10_0000);
+    let trie = export_trie_two("_Foo", 0x10_0000, "_Foo2", 0x10_0004);
     let trie_off = d.len() as u32;
     d.extend_from_slice(&trie);
     // chained fixups blob
@@ -783,9 +811,9 @@ fn build_chained_exec() -> Vec<u8> {
     blob.extend_from_slice(&0u32.to_le_bytes()); // version
     blob.extend_from_slice(&28u32.to_le_bytes()); // starts_offset
     blob.extend_from_slice(&64u32.to_le_bytes()); // imports_offset
-    blob.extend_from_slice(&68u32.to_le_bytes()); // symbols_offset
-    blob.extend_from_slice(&1u32.to_le_bytes()); // imports_count
-    blob.extend_from_slice(&0u32.to_le_bytes()); // imports_format: chained_import
+    blob.extend_from_slice(&72u32.to_le_bytes()); // symbols_offset
+    blob.extend_from_slice(&2u32.to_le_bytes()); // imports_count
+    blob.extend_from_slice(&1u32.to_le_bytes()); // imports_format: DYLD_CHAINED_IMPORT (1-based)
     blob.extend_from_slice(&0u32.to_le_bytes()); // symbols_format
     assert_eq!(blob.len(), 28);
     // starts_in_image: seg_count, seg_info_offset[1]
@@ -804,10 +832,16 @@ fn build_chained_exec() -> Vec<u8> {
     while blob.len() < 64 {
         blob.push(0);
     }
-    // import record (format 0): ord 0 (self), not weak, not lazy, name at 0
-    blob.extend_from_slice(&0u32.to_le_bytes());
-    assert_eq!(blob.len(), 68);
+    // import records: ord 0 (self), name offsets relative to the symbol
+    // pool; the second exercises bit 9 (the 23-bit name_offset field)
+    blob.extend_from_slice(&0u32.to_le_bytes()); // _Foo at pool+0
+    blob.extend_from_slice(&((77u32 << 9) | 0u32).to_le_bytes()); // _Foo2 at pool+77
+    assert_eq!(blob.len(), 72);
     blob.extend_from_slice(b"_Foo\0");
+    while blob.len() < 72 + 77 {
+        blob.push(0);
+    }
+    blob.extend_from_slice(b"_Foo2\0");
     d.extend_from_slice(&blob);
 
     // __DATA: two encoded chain entries, real PTR_64_OFFSET layout:
@@ -818,8 +852,10 @@ fn build_chained_exec() -> Vec<u8> {
     let target = 0x10_0000u64; // __DATA vm offset from the mach header
     let rebase = (2u64 << 51) | target; // next=2 slots (8 bytes) ahead, bind=0
     d.extend_from_slice(&rebase.to_le_bytes());
-    let chained_bind = 1u64 << 63; // bind bit set, import index 0, next=0
+    let chained_bind = (2u64 << 51) | (1u64 << 63); // import 0, next=2
     d.extend_from_slice(&chained_bind.to_le_bytes());
+    let chained_bind2 = (1u64 << 63) | 1; // import 1, next=0: chain end
+    d.extend_from_slice(&chained_bind2.to_le_bytes());
 
     d[cf_pos + 8..cf_pos + 12].copy_from_slice(&cf_off.to_le_bytes());
     d[cf_pos + 12..cf_pos + 16].copy_from_slice(&(blob.len() as u32).to_le_bytes());
@@ -836,11 +872,13 @@ fn chained_fixups_apply_rebases_and_binds() {
     let m = loader::map_image_with(&img, &data, Some(0x100000)).unwrap();
     let noop: loader::Resolver<'_> = &|_l, _n| None;
     let counts = loader::apply_chained_fixups(&img, &data, &m, noop);
-    assert_eq!(counts.resolved, 2, "rebase entry plus self bind");
+    assert_eq!(counts.resolved, 3, "rebase plus two chained self binds");
     let slot0 = unsafe { std::ptr::read_volatile((m.base as u64 + 0x100000) as *const u64) };
     assert_eq!(slot0, 0x20_0000, "PTR_64_OFFSET rebase restores the vmaddr");
     let slot1 = unsafe { std::ptr::read_volatile((m.base as u64 + 0x100008) as *const u64) };
     assert_eq!(slot1, 0x10_0000, "chained bind resolves against self exports");
+    let slot2 = unsafe { std::ptr::read_volatile((m.base as u64 + 0x100010) as *const u64) };
+    assert_eq!(slot2, 0x10_0004, "bind name offset honors the 23-bit field");
 }
 
 #[test]
