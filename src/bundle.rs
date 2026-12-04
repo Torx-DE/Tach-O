@@ -5,6 +5,7 @@
 //! - /System/... library references are searched under the shim root
 //!   `/usr/lib/cutefish-reef` (the "@root/" concept in reef's rodata).
 
+use crate::macho::Image;
 use crate::plist;
 use std::path::{Path, PathBuf};
 
@@ -106,6 +107,44 @@ pub fn shim_candidates(name: &str, shim_root: &Path) -> Vec<PathBuf> {
             out.push(mapped);
             // also the root itself as-is (reef binds host /usr via "@root/")
             out.push(shim_root.join(name.trim_start_matches('/')));
+        }
+    }
+    out
+}
+
+/// Which shim dylibs must be loaded to complete a launch closure: walk
+/// the main image and every parsed dep's dependency names; an absolute
+/// name that no loaded dep satisfies and that maps into the shim root
+/// becomes an extra dep. Loaded shims can pull in further shims, so the
+/// caller loops until this returns empty (it always terminates: names
+/// are deduplicated and only files that exist are returned).
+pub fn shim_closure(
+    img: &Image,
+    deps: &[(Image, Vec<u8>)],
+    shim_root: &Path,
+) -> Vec<PathBuf> {
+    let mut names: Vec<String> = img.dylibs.iter().map(|d| d.name.clone()).collect();
+    for (di, _) in deps {
+        for d in &di.dylibs {
+            names.push(d.name.clone());
+        }
+    }
+    names.sort();
+    names.dedup();
+    let mut out = Vec::new();
+    for name in names {
+        if name.starts_with('@') {
+            // @rpath/@loader_path names resolve inside the bundle closure
+            continue;
+        }
+        if deps.iter().any(|d| crate::macho::symbols::dep_matches(d, &name)) {
+            continue;
+        }
+        for c in shim_candidates(&name, shim_root) {
+            if c.is_file() {
+                out.push(c);
+                break;
+            }
         }
     }
     out

@@ -108,6 +108,203 @@ fn build_minimal_dylib() -> Vec<u8> {
     d
 }
 
+/// A shim dylib: LC_ID_DYLIB carries the System install name it stands
+/// in for, and the exports trie publishes one symbol. Base 0 (vmaddrs ==
+/// file offsets), like build_objc_dylib.
+fn build_shim_dylib(install_name: &str, export: &str, addr: u64) -> Vec<u8> {
+    let mut d = Vec::new();
+    put_u32(0xfeed_facf, &mut d);
+    put_u32(0x0100_0007, &mut d);
+    put_u32(3, &mut d);
+    put_u32(6, &mut d); // MH_DYLIB
+    put_u32(4, &mut d); // ncmds: ID + TEXT + DATA + EXPORTS_TRIE
+    put_u32(0, &mut d); // sizeofcmds patched below
+    put_u32(0, &mut d);
+    put_u32(0, &mut d);
+
+    let mut name = install_name.as_bytes().to_vec();
+    name.push(0);
+    while name.len() % 4 != 0 {
+        name.push(0);
+    }
+    let mut id = Vec::new();
+    put_u32(0xd, &mut id); // LC_ID_DYLIB
+    put_u32((24 + name.len()) as u32, &mut id);
+    put_u32(24, &mut id);
+    put_u32(0, &mut id);
+    put_u32(0, &mut id);
+    put_u32(0, &mut id);
+    id.extend_from_slice(&name);
+    d.extend_from_slice(&id);
+
+    for (segname, vmaddr, filesize, prot) in [
+        (b"__TEXT\0\0\0\0\0\0\0\0\0\0", 0u64, 0x800u64, 5u32),
+        (b"__DATA\0\0\0\0\0\0\0\0\0\0", 0x800u64, 16u64, 3u32),
+    ] {
+        let mut seg = Vec::new();
+        put_u32(0x19, &mut seg);
+        put_u32(72, &mut seg);
+        seg.extend_from_slice(segname);
+        seg.extend_from_slice(&vmaddr.to_le_bytes());
+        seg.extend_from_slice(&filesize.to_le_bytes());
+        seg.extend_from_slice(&vmaddr.to_le_bytes()); // fileoff == vmaddr
+        seg.extend_from_slice(&filesize.to_le_bytes());
+        put_u32(7, &mut seg);
+        put_u32(prot, &mut seg);
+        put_u32(0, &mut seg);
+        put_u32(0, &mut seg);
+        d.extend_from_slice(&seg);
+    }
+    let et_pos = d.len();
+    put_u32(0x8000_0033, &mut d);
+    put_u32(16, &mut d);
+    for _ in 0..2 {
+        put_u32(0, &mut d);
+    }
+    let cmdsize = (d.len() - 32) as u32;
+    d[20..24].copy_from_slice(&cmdsize.to_le_bytes());
+    let trie = export_trie_one(export, addr);
+    let trie_off = d.len() as u32;
+    d.extend_from_slice(&trie);
+    d[et_pos + 8..et_pos + 12].copy_from_slice(&trie_off.to_le_bytes());
+    d[et_pos + 12..et_pos + 16].copy_from_slice(&(trie.len() as u32).to_le_bytes());
+    while d.len() < 0x810 {
+        d.push(0);
+    }
+    d
+}
+
+/// An executable that imports NSApplicationMain from the AppKit System
+/// framework and binds one __DATA slot to it (classic dyld_info stream).
+fn build_shim_exec() -> Vec<u8> {
+    const APPKIT: &str = "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit";
+    let mut d = Vec::new();
+    put_u32(0xfeed_facf, &mut d);
+    put_u32(0x0100_0007, &mut d);
+    put_u32(3, &mut d);
+    put_u32(2, &mut d); // MH_EXECUTE
+    put_u32(4, &mut d); // ncmds: LOAD_DYLIB + TEXT + DATA + DYLD_INFO
+    put_u32(0, &mut d); // sizeofcmds patched below
+    put_u32(0, &mut d);
+    put_u32(0, &mut d);
+
+    let mut name = APPKIT.as_bytes().to_vec();
+    name.push(0);
+    while name.len() % 4 != 0 {
+        name.push(0);
+    }
+    let mut ld = Vec::new();
+    put_u32(0xc, &mut ld); // LC_LOAD_DYLIB
+    put_u32((24 + name.len()) as u32, &mut ld);
+    put_u32(24, &mut ld);
+    put_u32(0, &mut ld);
+    put_u32(0, &mut ld);
+    put_u32(0, &mut ld);
+    ld.extend_from_slice(&name);
+    d.extend_from_slice(&ld);
+
+    for (segname, vmaddr, filesize, prot) in [
+        (b"__TEXT\0\0\0\0\0\0\0\0\0\0", 0x10_0000u64, 512u64, 5u32),
+        (b"__DATA\0\0\0\0\0\0\0\0\0\0", 0x20_0000u64, 16u64, 3u32),
+    ] {
+        let mut seg = Vec::new();
+        put_u32(0x19, &mut seg);
+        put_u32(72, &mut seg);
+        seg.extend_from_slice(segname);
+        seg.extend_from_slice(&vmaddr.to_le_bytes());
+        seg.extend_from_slice(&filesize.to_le_bytes());
+        seg.extend_from_slice(&(if vmaddr == 0x10_0000 { 0u64 } else { 512u64 }).to_le_bytes());
+        seg.extend_from_slice(&filesize.to_le_bytes());
+        put_u32(7, &mut seg);
+        put_u32(prot, &mut seg);
+        put_u32(0, &mut seg);
+        put_u32(0, &mut seg);
+        d.extend_from_slice(&seg);
+    }
+    let di_pos = d.len();
+    put_u32(0x20, &mut d); // LC_DYLD_INFO
+    put_u32(48, &mut d);
+    for _ in 0..10 {
+        put_u32(0, &mut d);
+    }
+    let cs = (d.len() - 32) as u32;
+    d[20..24].copy_from_slice(&cs.to_le_bytes());
+    while d.len() < 256 {
+        d.push(0);
+    }
+    let bind_off = d.len() as u32;
+    let mut bs = Vec::new();
+    bs.push(0x11); // SET_DYLIB_ORDINAL_IMM (opcode 1, ordinal in the high nibble)
+    bs.push(0x40); // SET_SYMBOL_TRAILING_FLAGS_IMM
+    bs.extend_from_slice(b"NSApplicationMain\0");
+    bs.push(0x71); // SET_SEGMENT_AND_OFFSET_ULEB, segment 1
+    bs.push(0x00);
+    bs.push(0x80); // DO_BIND
+    d.extend_from_slice(&bs);
+    while d.len() < 512 {
+        d.push(0);
+    }
+    d.extend_from_slice(&[0u8; 16]);
+    d[di_pos + 16..di_pos + 20].copy_from_slice(&bind_off.to_le_bytes());
+    d[di_pos + 20..di_pos + 24].copy_from_slice(&(bs.len() as u32).to_le_bytes());
+    d
+}
+
+#[test]
+fn shim_closure_maps_system_frameworks() {
+    use tacho_lib::bundle;
+    let data = build_shim_exec();
+    let img = tacho_lib::parse_slice_for_tests(&data, "mem");
+    let dir = std::env::temp_dir().join(format!("tacho-shim-root-{}", std::process::id()));
+    let fw = dir.join("System/Library/Frameworks/AppKit.framework/Versions/C");
+    std::fs::create_dir_all(&fw).unwrap();
+    let shim = fw.join("AppKit");
+    std::fs::write(
+        &shim,
+        build_shim_dylib(
+            "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
+            "NSApplicationMain",
+            0x100,
+        ),
+    )
+    .unwrap();
+    let add = bundle::shim_closure(&img, &[], &dir);
+    assert_eq!(add, vec![shim.clone()], "AppKit dep maps into the shim root");
+    // once the shim is a parsed dep, the same call reports nothing new
+    let shim_bytes = std::fs::read(&shim).unwrap();
+    let shim_img = tacho_lib::parse_slice_for_tests(&shim_bytes, "shim");
+    let add2 = bundle::shim_closure(&img, &[(shim_img, shim_bytes)], &dir);
+    assert!(add2.is_empty(), "satisfied names are not re-added");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn shim_dep_resolves_appkit_bind() {
+    use tacho_lib::macho::{loader, symbols};
+    let exec_data = build_shim_exec();
+    let exec = tacho_lib::parse_slice_for_tests(&exec_data, "mem");
+    let shim_data = build_shim_dylib(
+        "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
+        "NSApplicationMain",
+        0x100,
+    );
+    let shim = tacho_lib::parse_slice_for_tests(&shim_data, "shim");
+    let m = loader::map_image_with(&exec, &exec_data, Some(0x100000)).unwrap();
+    let ms = loader::map_image(&shim, &shim_data).unwrap();
+    let deps = vec![(shim, shim_data)];
+    let mut stubs = symbols::StubTable::new();
+    let slides = [ms.slide];
+    let resolver = symbols::closure_resolver(&deps, &slides, &mut stubs);
+    let resolve: loader::Resolver<'_> = &resolver;
+    loader::apply_binds(&exec, &exec_data, &m, resolve);
+    let slot = unsafe { std::ptr::read_volatile((m.base as u64 + 0x100000) as *const u64) };
+    assert_eq!(
+        slot,
+        ms.base as u64 + 0x100,
+        "AppKit bind resolves against the shim's export, not a stub"
+    );
+}
+
 #[test]
 fn minimal_dylib_parses() {
     let data = build_minimal_dylib();

@@ -215,6 +215,7 @@ fn cmd_run(args: &[String]) {
         let (dd, di) = load_any(Path::new(p));
         deps.push((di, dd));
     }
+    complete_shim_closure(&img, &mut deps, "run");
     match loader::run_with_closure(&img, &data, &deps) {
         Ok(code) => outln!("guest exited with {}", code),
         Err(e) => die(&format!("run: {e}")),
@@ -602,6 +603,33 @@ fn cmd_launch(args: &[String]) {
     launch_exec(&p, &libs)
 }
 
+/// Complete the dependency closure against the reef shim root: System
+/// frameworks the bundle does not ship resolve against re-implemented
+/// shims, which is what gives the guest a working AppKit bootstrap
+/// (NSApplicationMain and the event loop) instead of zero-return stubs.
+/// Shims pull in further shims, so iterate to a fixpoint.
+fn complete_shim_closure(
+    img: &macho::Image,
+    deps: &mut Vec<(macho::Image, Vec<u8>)>,
+    cmd: &str,
+) {
+    let shim_root = PathBuf::from(bundle::DEFAULT_SHIM_ROOT);
+    if !shim_root.is_dir() {
+        return;
+    }
+    for _ in 0..8 {
+        let add = bundle::shim_closure(img, deps, &shim_root);
+        if add.is_empty() {
+            break;
+        }
+        for p in add {
+            // load_any dies on hard errors, so any shim reaching here loads
+            let (dd, di) = load_any(&p);
+            deps.push((di, dd));
+        }
+    }
+}
+
 fn launch_exec(exec: &PathBuf, libs: &[String]) {
     let (data, img) = load_any(exec);
     let mut deps: Vec<(macho::Image, Vec<u8>)> = Vec::new();
@@ -614,6 +642,7 @@ fn launch_exec(exec: &PathBuf, libs: &[String]) {
             outln!("launch: dependency {} not found, skipping", path.display());
         }
     }
+    complete_shim_closure(&img, &mut deps, "launch");
     match loader::run_with_closure(&img, &data, &deps) {
         Ok(code) => outln!("guest exited with status {code}"),
         Err(e) => die(&format!("launch: {e}")),
